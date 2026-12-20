@@ -39,6 +39,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<button v-else-if="action === 'menu'" :ref="registerMenuRef" :class="buttonClass" class="_button" :aria-label="noteFooterItemDef.menu.title" @mousedown.prevent="emit('menu')">
 			<i class="ti ti-dots"></i>
 		</button>
+		<slot v-else-if="action === 'quote' && extraQuote" name="quote"/>
+		<slot v-else-if="action === 'favorite' && extraFavorite" name="favorite"/>
 		<button v-else v-tooltip="getMenuActionTitle(action)" :class="buttonClass" class="_button" :aria-label="getMenuActionTitle(action)" @pointerenter="prefetchNoteState(action)" @focus="prefetchNoteState(action)" @click="emit('menuAction', action, $event)">
 			<i class="ti" :class="getMenuActionIcon(action)"></i>
 		</button>
@@ -47,7 +49,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { computed, ref, watch } from 'vue';
+import { computed, ref, useSlots, watch } from 'vue';
 import * as Misskey from 'misskey-js';
 import { prefer } from '@/preferences.js';
 import { i18n } from '@/i18n.js';
@@ -88,7 +90,23 @@ const webTranslatorAvailable = (
 
 const actions = computed(() => getEffectiveNoteFooterActions(prefer.r.noteFooterActions.value, prefer.r.showClipButtonInNoteFooter.value));
 
-const visibleActions = computed(() => actions.value.filter(action => {
+const slots = useSlots();
+const extraQuote = computed(() => slots.quote != null && !actions.value.includes('quote') && !prefer.r.directRenote.value && prefer.r.separateQuoteButton.value && props.canRenote);
+const extraFavorite = computed(() => slots.favorite != null && !actions.value.includes('favorite') && prefer.r.showFavoriteButton.value);
+const orderedActions = computed(() => {
+	const items: NoteFooterActionKey[] = [...actions.value];
+	if (extraQuote.value) items.push('quote');
+	if (extraFavorite.value) items.push('favorite');
+	if (!items.includes('renote')) return items;
+
+	const result: NoteFooterActionKey[] = items.filter(key => key !== 'quote' && key !== 'favorite');
+	const following = (['quote', 'favorite'] as const).filter(key => items.includes(key));
+	result.splice(result.indexOf('renote') + 1, 0, ...following);
+	return result;
+});
+
+const visibleActions = computed(() => orderedActions.value.filter(action => {
+	if ((action === 'quote' && extraQuote.value) || (action === 'favorite' && extraFavorite.value)) return true;
 	if (action === 'like') {
 		return props.note.reactionAcceptance !== 'likeOnly' && props.reactiveNote.myReaction == null && prefer.r.showLikeButton.value;
 	}

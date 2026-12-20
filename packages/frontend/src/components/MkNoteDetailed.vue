@@ -179,13 +179,6 @@ SPDX-License-Identifier: AGPL-3.0-only
 				:myReactions="$appearNote.myReactions"
 					:noteId="appearNote.id"
 				/>
-				<button v-if="!actions.includes('quote') && !prefer.s.directRenote && prefer.s.separateQuoteButton && canRenote" ref="quoteButton" v-tooltip="i18n.ts.quote" :class="$style.noteFooterButton" class="_button" @click="quote()">
-					<i class="ti ti-quote"></i>
-				</button>
-				<button v-if="!actions.includes('favorite') && prefer.s.showFavoriteButton" ref="favoriteButton" v-tooltip="i18n.ts.favorite" :class="$style.noteFooterButton" class="_button" @click="toggleFavorite()">
-					<i v-if="isFavorited" class="ti ti-star-filled" style="color: var(--MI_THEME-accent);"></i>
-					<i v-else class="ti ti-star"></i>
-				</button>
 				<MkNoteFooter
 					:note="appearNote"
 					:reactiveNote="$appearNote"
@@ -200,7 +193,19 @@ SPDX-License-Identifier: AGPL-3.0-only
 					@clip="clip()"
 					@menu="showMenu()"
 					@menuAction="runFooterMenuAction"
-				/>
+				>
+					<template #quote>
+						<button ref="quoteButton" v-tooltip="i18n.ts.quote" :class="$style.noteFooterButton" class="_button" @click="quote()">
+							<i class="ti ti-quote"></i>
+						</button>
+					</template>
+					<template #favorite>
+						<button ref="favoriteButton" v-tooltip="i18n.ts.favorite" :class="$style.noteFooterButton" class="_button" @click="toggleFavorite()">
+							<i v-if="isFavorited" class="ti ti-star-filled" style="color: var(--MI_THEME-accent);"></i>
+							<i v-else class="ti ti-star"></i>
+						</button>
+					</template>
+				</MkNoteFooter>
 			</footer>
 		</article>
 		<div :class="$style.tabsWrapper">
@@ -316,7 +321,6 @@ import MkButton from '@/components/MkButton.vue';
 import MkDeliveryTargetsDisplay from '@/components/MkDeliveryTargetsDisplay.vue';
 import MkNoteFooter from '@/components/MkNoteFooter.vue';
 import { llmTranslationSourceLang } from '@/utility/tempura-script/note-translation.js';
-import { getEffectiveNoteFooterActions } from '@/utility/note-footer.js';
 import type { NoteFooterActionKey } from '@/utility/note-footer.js';
 
 const props = withDefaults(defineProps<{
@@ -338,7 +342,6 @@ const reactButton = ref<HTMLElement | null>(null);
 const heartReactButton = ref<HTMLElement | null>(null);
 const clipButton = ref<HTMLElement | null>(null);
 const quoteButton = useTemplateRef<HTMLElement>('quoteButton');
-const actions = computed(() => getEffectiveNoteFooterActions(prefer.s.noteFooterActions, prefer.s.showClipButtonInNoteFooter));
 const galleryEl = useTemplateRef('galleryEl');
 const deliveryTargetsIcon = useTemplateRef('deliveryTargetsIcon');
 
