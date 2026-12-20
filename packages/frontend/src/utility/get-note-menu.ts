@@ -8,7 +8,7 @@ import { url } from '@@/js/config.js';
 import { claimAchievement } from './achievements.js';
 import { directQuote } from './direct-quote.js';
 import type { Ref, ShallowRef } from 'vue';
-import type { MenuItem } from '@/types/menu.js';
+import type { MenuButton, MenuItem, MenuParent } from '@/types/menu.js';
 import { $i } from '@/i.js';
 import { i18n } from '@/i18n.js';
 import { instance } from '@/instance.js';
@@ -18,15 +18,18 @@ import { copyToClipboard } from '@/utility/copy-to-clipboard.js';
 import { store } from '@/store.js';
 import { miLocalStorage } from '@/local-storage.js';
 import { getUserMenu } from '@/utility/get-user-menu.js';
-import { clipsCache, favoritedChannelsCache } from '@/cache.js';
+import { clipsCache, favoritedChannelsCache, updateCachedClipNotesCount } from '@/cache.js';
 import MkRippleEffect from '@/components/MkRippleEffect.vue';
 import { isSupportShare } from '@/utility/navigator.js';
 import { getAppearNote } from '@/utility/get-appear-note.js';
 import { genEmbedCode } from '@/utility/get-embed-code.js';
 import { showNoteSummary } from '@/utility/tempura-script/note-summarization.js';
+import { getTranslatableNoteText, llmTranslationSourceLang, translateNoteWithLlm } from '@/utility/tempura-script/note-translation.js';
+import { displayLlmError } from '@/utils/errorHandler.js';
 import { prefer } from '@/preferences.js';
 import { getPluginHandlers } from '@/plugin.js';
 import { globalEvents } from '@/events.js';
+import { canRenoteNote, getEffectiveNoteFooterActions } from '@/utility/note-footer.js';
 
 const isInBrowserTranslationAvailable = (
 	'LanguageDetector' in window &&
@@ -48,59 +51,57 @@ export async function getNoteClipMenu(props: {
 	const appearNote = getAppearNote(props.note) ?? props.note;
 
 	const clips = await clipsCache.fetch();
-	const menu: MenuItem[] = [...clips.map(clip => ({
-		text: getClipName(clip),
-		action: () => {
-			claimAchievement('noteClipped1');
-			os.promiseDialog(
-				misskeyApi('clips/add-note', { clipId: clip.id, noteId: appearNote.id }),
-				null,
-				async (err) => {
-					if (err.id === '734806c4-542c-463a-9311-15c512803965') {
-						const confirm = await os.confirm({
-							type: 'warning',
-							text: i18n.tsx.confirmToUnclipAlreadyClippedNote({ name: clip.name }),
-						});
-						if (!confirm.canceled) {
-							os.apiWithDialog('clips/remove-note', { clipId: clip.id, noteId: appearNote.id }).then(() => {
-								clipsCache.set(clips.map(c => {
-									if (c.id === clip.id) {
-										return {
-											...c,
-											notesCount: Math.max(0, ((c.notesCount ?? 0) - 1)),
-										};
-									} else {
-										return c;
-									}
-								}));
+	const containingClips = await misskeyApi('notes/clips', { noteId: appearNote.id }).catch(() => [] as Misskey.entities.Clip[]);
+	const containingClipIds = new Set(containingClips.map(clip => clip.id));
+
+	const menu: MenuItem[] = [...clips.map(clip => {
+		const isClipped = containingClipIds.has(clip.id);
+		return {
+			text: isClipped ? `${getClipName(clip)} (${i18n.ts.unclip})` : getClipName(clip),
+			icon: isClipped ? 'ti ti-backspace' : 'ti ti-paperclip',
+			action: () => {
+				if (isClipped) {
+					os.apiWithDialog('clips/remove-note', { clipId: clip.id, noteId: appearNote.id }).then(() => {
+						updateCachedClipNotesCount(clip.id, -1);
+						globalEvents.emit('noteRemovedFromClip', clip.id, appearNote.id);
+					});
+					return;
+				}
+
+				claimAchievement('noteClipped1');
+				os.promiseDialog(
+					misskeyApi('clips/add-note', { clipId: clip.id, noteId: appearNote.id }),
+					null,
+					async (err) => {
+						if (err.id === '734806c4-542c-463a-9311-15c512803965') {
+							const confirm = await os.confirm({
+								type: 'warning',
+								text: i18n.tsx.confirmToUnclipAlreadyClippedNote({ name: clip.name }),
+							});
+							if (!confirm.canceled) {
+								os.apiWithDialog('clips/remove-note', { clipId: clip.id, noteId: appearNote.id }).then(() => {
+									updateCachedClipNotesCount(clip.id, -1);
+									globalEvents.emit('noteRemovedFromClip', clip.id, appearNote.id);
+								});
+							}
+						} else if (err.id === 'f0dba960-ff73-4615-8df4-d6ac5d9dc118') {
+							os.alert({
+								type: 'error',
+								text: i18n.ts.clipNoteLimitExceeded,
+							});
+						} else {
+							os.alert({
+								type: 'error',
+								text: err.message + '\n' + err.id,
 							});
 						}
-					} else if (err.id === 'f0dba960-ff73-4615-8df4-d6ac5d9dc118') {
-						os.alert({
-							type: 'error',
-							text: i18n.ts.clipNoteLimitExceeded,
-						});
-					} else {
-						os.alert({
-							type: 'error',
-							text: err.message + '\n' + err.id,
-						});
-					}
-				},
-			).then(() => {
-				clipsCache.set(clips.map(c => {
-					if (c.id === clip.id) {
-						return {
-							...c,
-							notesCount: (c.notesCount ?? 0) + 1,
-						};
-					} else {
-						return c;
-					}
-				}));
-			});
-		},
-	})), { type: 'divider' }, {
+					},
+				).then(() => {
+					updateCachedClipNotesCount(clip.id, 1);
+				});
+			},
+		};
+	}), { type: 'divider' }, {
 		icon: 'ti ti-plus',
 		text: i18n.ts.createNew,
 		action: async () => {
@@ -139,6 +140,7 @@ export async function getNoteClipMenu(props: {
 
 export function getAbuseNoteMenu(note: Misskey.entities.Note, text: string): MenuItem {
 	return {
+		noteFooterAction: 'reportAbuse',
 		icon: 'ti ti-exclamation-circle',
 		text,
 		action: async (): Promise<void> => {
@@ -158,6 +160,7 @@ export function getAbuseNoteMenu(note: Misskey.entities.Note, text: string): Men
 
 export function getCopyNoteLinkMenu(note: Misskey.entities.Note, text: string): MenuItem {
 	return {
+		noteFooterAction: 'copyLink',
 		icon: 'ti ti-link',
 		text,
 		action: (): void => {
@@ -171,6 +174,7 @@ function getNoteEmbedCodeMenu(note: Misskey.entities.Note, text: string): MenuIt
 	if (['specified', 'followers'].includes(note.visibility)) return undefined;
 
 	return {
+		noteFooterAction: 'embed',
 		icon: 'ti ti-code',
 		text,
 		action: (): void => {
@@ -185,6 +189,7 @@ export function getNoteMenu(props: {
 	translating: Ref<boolean>;
 	currentClip?: Misskey.entities.Clip | null;
 	currentAntenna?: Misskey.entities.Antenna | null;
+	includeStateDependentItems?: boolean;
 }) {
 	const appearNote = getAppearNote(props.note) ?? props.note;
 	const link = appearNote.url ?? appearNote.uri;
@@ -243,6 +248,7 @@ export function getNoteMenu(props: {
 			await misskeyApi('notes/delete', {
 				noteId: appearNote.id,
 			});
+			globalEvents.emit('noteDeleted', appearNote.id);
 
 			if (appearNote.files && appearNote.files.length > 0) {
 				await Promise.all(
@@ -260,16 +266,33 @@ export function getNoteMenu(props: {
 		});
 	}
 
-	function toggleFavorite(favorite: boolean): void {
-		claimAchievement('noteFavorited1');
-		os.apiWithDialog(favorite ? 'notes/favorites/create' : 'notes/favorites/delete', {
-			noteId: appearNote.id,
+	function makePrivate(): void {
+		os.confirm({
+			type: 'warning',
+			text: `${i18n.ts._makePrivate.description} ${i18n.ts._makePrivate.confirm}`,
+		}).then(({ canceled }) => {
+			if (canceled) return;
+
+			misskeyApi('notes/make-private', {
+				noteId: appearNote.id,
+			});
 		});
 	}
 
-	function toggleThreadMute(mute: boolean): void {
-		os.apiWithDialog(mute ? 'notes/thread-muting/create' : 'notes/thread-muting/delete', {
+	function toggleFavorite(favorite: boolean): Promise<unknown> {
+		claimAchievement('noteFavorited1');
+		return os.apiWithDialog(favorite ? 'notes/favorites/create' : 'notes/favorites/delete', {
 			noteId: appearNote.id,
+		}).then(() => {
+			globalEvents.emit('noteFavoriteChanged', appearNote.id, favorite);
+		});
+	}
+
+	function toggleThreadMute(mute: boolean): Promise<unknown> {
+		return os.apiWithDialog(mute ? 'notes/thread-muting/create' : 'notes/thread-muting/delete', {
+			noteId: appearNote.id,
+		}).then(() => {
+			globalEvents.emit('noteThreadMuteChanged', appearNote.id, mute);
 		});
 	}
 
@@ -289,7 +312,10 @@ export function getNoteMenu(props: {
 
 	async function unclip(): Promise<void> {
 		if (!props.currentClip) return;
-		os.apiWithDialog('clips/remove-note', { clipId: props.currentClip.id, noteId: appearNote.id });
+		os.apiWithDialog('clips/remove-note', { clipId: props.currentClip.id, noteId: appearNote.id }).then(() => {
+			updateCachedClipNotesCount(props.currentClip!.id, -1);
+			globalEvents.emit('noteRemovedFromClip', props.currentClip!.id, appearNote.id);
+		});
 	}
 
 	async function removeFromAntenna(): Promise<void> {
@@ -330,14 +356,35 @@ export function getNoteMenu(props: {
 		os.pageWindow(`/notes/${appearNote.id}`);
 	}
 
+	async function translateWithLlm(): Promise<void> {
+		if (props.translating.value) return;
+		if (props.translation.value?.sourceLang === llmTranslationSourceLang) return;
+
+		props.translating.value = true;
+		try {
+			props.translation.value = await translateNoteWithLlm(appearNote);
+		} catch (error: any) {
+			console.error('LLM translation error:', error);
+			displayLlmError(error, i18n.ts._llm._error.noteTranslation);
+		} finally {
+			props.translating.value = false;
+		}
+	}
+
 	async function translate(): Promise<void> {
 		if (props.translation.value != null) return;
-		if (prefer.s['experimental.enableWebTranslatorApi'] && isInBrowserTranslationAvailable && appearNote.text != null) {
+
+		let text = appearNote.text ?? '';
+		if (appearNote.cw != null) {
+			text = `${appearNote.cw}\n-----\n${text}`;
+		}
+
+		if (prefer.s['experimental.enableWebTranslatorApi'] && isInBrowserTranslationAvailable && text.trim() !== '') {
 			props.translating.value = true;
 			try {
 				// @ts-expect-error 実験的なAPIなので型定義がない
 				const detector = await LanguageDetector.create();
-				const langResult = await detector.detect(appearNote.text);
+				const langResult = await detector.detect(text);
 				let localStorageLang = miLocalStorage.getItem('lang');
 				if (localStorageLang != null) {
 					localStorageLang = localStorageLang.split('-')[0];
@@ -347,7 +394,7 @@ export function getNoteMenu(props: {
 				if (langResult[0]?.detectedLanguage === localStorageLang || langResult[0]?.detectedLanguage === navigator.language) {
 					props.translation.value = {
 						sourceLang: langResult[0]?.detectedLanguage ?? 'unknown',
-						text: appearNote.text,
+						text: text,
 					};
 					return;
 				}
@@ -357,7 +404,7 @@ export function getNoteMenu(props: {
 					sourceLanguage: langResult[0]?.detectedLanguage,
 					targetLanguage: localStorageLang ?? navigator.language,
 				});
-				const translated = await translator.translate(appearNote.text);
+				const translated = await translator.translate(text);
 				props.translation.value = {
 					sourceLang: langResult[0]?.detectedLanguage ?? 'unknown',
 					text: translated,
@@ -379,12 +426,14 @@ export function getNoteMenu(props: {
 	const menuItems: MenuItem[] = [];
 
 	if ($i) {
-		const statePromise = misskeyApi('notes/state', {
+		const includeStateDependentItems = props.includeStateDependentItems ?? true;
+		const statePromise = includeStateDependentItems ? misskeyApi('notes/state', {
 			noteId: appearNote.id,
-		});
+		}) : null;
 
 		if (props.currentClip?.userId === $i.id) {
 			menuItems.push({
+				noteFooterAction: 'unclip',
 				icon: 'ti ti-backspace',
 				text: i18n.ts.unclip,
 				danger: true,
@@ -392,30 +441,35 @@ export function getNoteMenu(props: {
 			}, { type: 'divider' });
 		}
 
-			menuItems.push({
-				icon: 'ti ti-info-circle',
-				text: i18n.ts.details,
-				action: openDetail,
-			}, ...(prefer.s.directRenote && $i ? [{
-				icon: 'ti ti-quote',
-				text: i18n.ts.quote,
-				action: () => {
-					directQuote({ note: appearNote });
-				},
-			}] as MenuItem[] : []), {
-				icon: 'ti ti-copy',
-				text: i18n.ts.copyContent,
-				action: copyContent,
+		menuItems.push({
+			noteFooterAction: 'details',
+			icon: 'ti ti-info-circle',
+			text: i18n.ts.details,
+			action: openDetail,
+		}, ...(prefer.s.directRenote && canRenoteNote(appearNote, $i.id) ? [{
+			noteFooterAction: 'quote',
+			icon: 'ti ti-quote',
+			text: i18n.ts.quote,
+			action: () => {
+				directQuote({ note: appearNote });
+			},
+		}] as MenuItem[] : []), {
+			noteFooterAction: 'copyContent',
+			icon: 'ti ti-copy',
+			text: i18n.ts.copyContent,
+			action: copyContent,
 		}, getCopyNoteLinkMenu(appearNote, i18n.ts.copyLink));
 
 		if (link) {
 			menuItems.push({
+				noteFooterAction: 'copyRemoteLink',
 				icon: 'ti ti-link',
 				text: i18n.ts.copyRemoteLink,
 				action: () => {
 					copyToClipboard(link);
 				},
 			}, {
+				noteFooterAction: 'showOnRemote',
 				icon: 'ti ti-external-link',
 				text: i18n.ts.showOnRemote,
 				action: () => {
@@ -431,6 +485,7 @@ export function getNoteMenu(props: {
 
 		if (isSupportShare()) {
 			menuItems.push({
+				noteFooterAction: 'share',
 				icon: 'ti ti-share',
 				text: i18n.ts.share,
 				action: share,
@@ -439,14 +494,25 @@ export function getNoteMenu(props: {
 
 		if ((prefer.s['experimental.enableWebTranslatorApi'] && isInBrowserTranslationAvailable) || ($i.policies.canUseTranslator && instance.translatorAvailable)) {
 			menuItems.push({
+				noteFooterAction: 'translate',
 				icon: 'ti ti-language-hiragana',
 				text: i18n.ts.translate,
 				action: translate,
 			});
 		}
 
-		if ($i.policies.canUseGeminiLLMAPI || prefer.s.geminiToken) {
+		if (($i.policies.canUseGeminiLLMAPI || prefer.s.openaiToken) && getTranslatableNoteText(appearNote).trim() !== '') {
 			menuItems.push({
+				noteFooterAction: 'llmTranslateNote',
+				icon: 'ti ti-language',
+				text: i18n.ts._llm.translateNote,
+				action: translateWithLlm,
+			});
+		}
+
+		if ($i.policies.canUseGeminiLLMAPI || prefer.s.openaiToken) {
+			menuItems.push({
+				noteFooterAction: 'summarizeNote',
 				icon: 'ti ti-file-text',
 				text: i18n.ts._llm.summarizeNote,
 				action: async () => {
@@ -455,44 +521,55 @@ export function getNoteMenu(props: {
 			});
 		}
 
-		menuItems.push({ type: 'divider' });
+		if (statePromise != null) {
+			menuItems.push({ type: 'divider' });
 
-		menuItems.push(statePromise.then(state => state.isFavorited ? {
-			icon: 'ti ti-star-off',
-			text: i18n.ts.unfavorite,
-			action: () => toggleFavorite(false),
-		} : {
-			icon: 'ti ti-star',
-			text: i18n.ts.favorite,
-			action: () => toggleFavorite(true),
-		}));
+			menuItems.push(statePromise.then(state => state.isFavorited ? {
+				noteFooterAction: 'favorite',
+				icon: 'ti ti-star-off',
+				text: i18n.ts.unfavorite,
+				action: () => toggleFavorite(false),
+			} : {
+				noteFooterAction: 'favorite',
+				icon: 'ti ti-star',
+				text: i18n.ts.favorite,
+				action: () => toggleFavorite(true),
+			}));
+		}
 
 		menuItems.push({
 			type: 'parent',
+			noteFooterAction: 'clip',
 			icon: 'ti ti-paperclip',
 			text: i18n.ts.clip,
 			children: () => getNoteClipMenu(props),
 		});
 
-		menuItems.push(statePromise.then(state => state.isMutedThread ? {
-			icon: 'ti ti-message-off',
-			text: i18n.ts.unmuteThread,
-			action: () => toggleThreadMute(false),
-		} : {
-			icon: 'ti ti-message-off',
-			text: i18n.ts.muteThread,
-			action: () => toggleThreadMute(true),
-		}));
+		if (statePromise != null) {
+			menuItems.push(statePromise.then(state => state.isMutedThread ? {
+				noteFooterAction: 'muteThread',
+				icon: 'ti ti-message-off',
+				text: i18n.ts.unmuteThread,
+				action: () => toggleThreadMute(false),
+			} : {
+				noteFooterAction: 'muteThread',
+				icon: 'ti ti-message-off',
+				text: i18n.ts.muteThread,
+				action: () => toggleThreadMute(true),
+			}));
+		}
 
 		if (appearNote.userId === $i.id) {
 			if (($i.pinnedNoteIds ?? []).includes(appearNote.id)) {
 				menuItems.push({
+					noteFooterAction: 'pin',
 					icon: 'ti ti-pinned-off',
 					text: i18n.ts.unpin,
 					action: () => togglePin(false),
 				});
 			} else {
 				menuItems.push({
+					noteFooterAction: 'pin',
 					icon: 'ti ti-pin',
 					text: i18n.ts.pin,
 					action: () => togglePin(true),
@@ -502,6 +579,7 @@ export function getNoteMenu(props: {
 
 		menuItems.push({
 			type: 'parent',
+			noteFooterAction: 'user',
 			icon: 'ti ti-user',
 			text: i18n.ts.user,
 			children: async () => {
@@ -521,6 +599,7 @@ export function getNoteMenu(props: {
 			menuItems.push({ type: 'divider' });
 			menuItems.push({
 				type: 'parent',
+				noteFooterAction: 'channel',
 				icon: 'ti ti-device-tv',
 				text: i18n.ts.channel,
 				children: async () => {
@@ -556,12 +635,14 @@ export function getNoteMenu(props: {
 			menuItems.push({ type: 'divider' });
 			if (appearNote.userId === $i.id) {
 				menuItems.push({
+					noteFooterAction: 'deleteAndEdit',
 					icon: 'ti ti-edit',
 					text: i18n.ts.deleteAndEdit,
 					action: delEdit,
 				});
-				if ($i && $i.policies.canUseMakePrivate) {
+				if ($i && (($i.policies.canUseMakePrivate ?? false) || $i.isAdmin)) {
 					menuItems.push({
+						noteFooterAction: 'makePrivate',
 						icon: 'ti ti-eye-off',
 						text: i18n.ts._makePrivate.text,
 						danger: true,
@@ -571,6 +652,7 @@ export function getNoteMenu(props: {
 			}
 			if (props.currentAntenna != null) {
 				menuItems.push({
+					noteFooterAction: 'removeFromAntenna',
 					icon: 'ti ti-trash',
 					text: i18n.ts.removeFromAntenna,
 					danger: true,
@@ -578,6 +660,7 @@ export function getNoteMenu(props: {
 				});
 			}
 			menuItems.push({
+				noteFooterAction: 'delete',
 				icon: 'ti ti-trash',
 				text: i18n.ts.delete,
 				danger: true,
@@ -585,6 +668,7 @@ export function getNoteMenu(props: {
 			});
 			if (appearNote.files && appearNote.files.length > 0) {
 				menuItems.push({
+					noteFooterAction: 'deleteWithFiles',
 					icon: 'ti ti-copy-x',
 					text: i18n.ts.deleteWithFiles,
 					danger: true,
@@ -594,6 +678,7 @@ export function getNoteMenu(props: {
 		} else if (props.currentAntenna != null) {
 			menuItems.push({ type: 'divider' });
 			menuItems.push({
+				noteFooterAction: 'removeFromAntenna',
 				icon: 'ti ti-trash',
 				text: i18n.ts.removeFromAntenna,
 				danger: true,
@@ -602,10 +687,12 @@ export function getNoteMenu(props: {
 		}
 	} else {
 		menuItems.push({
+			noteFooterAction: 'details',
 			icon: 'ti ti-info-circle',
 			text: i18n.ts.details,
 			action: openDetail,
 		}, {
+			noteFooterAction: 'copyContent',
 			icon: 'ti ti-copy',
 			text: i18n.ts.copyContent,
 			action: copyContent,
@@ -613,12 +700,14 @@ export function getNoteMenu(props: {
 
 		if (link != null) {
 			menuItems.push({
+				noteFooterAction: 'copyRemoteLink',
 				icon: 'ti ti-link',
 				text: i18n.ts.copyRemoteLink,
 				action: () => {
 					copyToClipboard(link);
 				},
 			}, {
+				noteFooterAction: 'showOnRemote',
 				icon: 'ti ti-external-link',
 				text: i18n.ts.showOnRemote,
 				action: () => {
@@ -648,6 +737,7 @@ export function getNoteMenu(props: {
 
 	if (prefer.s.devMode) {
 		menuItems.push({ type: 'divider' }, {
+			noteFooterAction: 'copyNoteId',
 			icon: 'ti ti-hash',
 			text: i18n.ts.copyNoteId,
 			action: () => {
@@ -669,6 +759,52 @@ export function getNoteMenu(props: {
 	};
 }
 
+export async function runNoteFooterMenuAction(props: {
+	note: Misskey.entities.Note;
+	translation: Ref<Misskey.entities.NotesTranslateResponse | null>;
+	translating: Ref<boolean>;
+	currentClip?: Misskey.entities.Clip | null;
+	currentAntenna?: Misskey.entities.Antenna | null;
+}, action: string, ev: MouseEvent): Promise<void> {
+	const anchorElement = ev.currentTarget as HTMLElement;
+	const appearNote = getAppearNote(props.note) ?? props.note;
+
+	if (action === 'quote') {
+		if (!canRenoteNote(appearNote, $i?.id)) return;
+		directQuote({ note: props.note, anchorElement });
+		return;
+	}
+
+	const { menu, cleanup } = getNoteMenu({
+		...props,
+		includeStateDependentItems: action === 'favorite' || action === 'muteThread',
+	});
+
+	try {
+		const resolvingItems = menu.map(item => Promise.resolve(item).catch(() => null));
+		let target: MenuButton | MenuParent | null = null;
+
+		for (const resolvingItem of resolvingItems) {
+			const item = await resolvingItem;
+			const candidate = item as MenuButton | MenuParent | null;
+			if (candidate != null && candidate.noteFooterAction === action && (candidate.type == null || candidate.type === 'button' || candidate.type === 'parent')) {
+				target = candidate;
+				break;
+			}
+		}
+		if (target == null) return;
+
+		if (target.type === 'parent') {
+			const children = typeof target.children === 'function' ? await target.children() : target.children;
+			await os.popupMenu(children, anchorElement);
+		} else {
+			target.action(ev as PointerEvent);
+		}
+	} finally {
+		cleanup();
+	}
+}
+
 type Visibility = (typeof Misskey.noteVisibilities)[number];
 
 export function smallerVisibility(a: Visibility, b: Visibility): Visibility {
@@ -680,11 +816,90 @@ export function smallerVisibility(a: Visibility, b: Visibility): Visibility {
 	return 'public';
 }
 
-export function getRenoteMenu(props: {
+type RenoteMenuProps = {
 	note: Misskey.entities.Note;
 	renoteButton: ShallowRef<HTMLElement | null | undefined>;
 	mock?: boolean;
-}) {
+};
+
+function rippleRenoteButton(renoteButton: ShallowRef<HTMLElement | null | undefined>): void {
+	const el = renoteButton.value;
+	if (el && prefer.s.animation) {
+		const rect = el.getBoundingClientRect();
+		const x = rect.left + (el.offsetWidth / 2);
+		const y = rect.top + (el.offsetHeight / 2);
+		const { dispose } = os.popup(MkRippleEffect, { x, y }, {
+			end: () => dispose(),
+		});
+	}
+}
+
+function renoteToTimeline(props: RenoteMenuProps): void {
+	const appearNote = getAppearNote(props.note) ?? props.note;
+	rippleRenoteButton(props.renoteButton);
+
+	if (!props.mock) {
+		const configuredVisibility = (prefer.s.rememberNoteVisibility ? store.s.visibility : prefer.s.defaultNoteVisibility) as (typeof Misskey.noteVisibilities)[number];
+		const localOnly = prefer.s.rememberNoteVisibility ? store.s.localOnly : prefer.s.defaultNoteLocalOnly;
+
+		let visibility: (typeof Misskey.noteVisibilities)[number] = appearNote.visibility as (typeof Misskey.noteVisibilities)[number];
+		visibility = smallerVisibility(visibility, configuredVisibility);
+		if (appearNote.channel?.isSensitive) {
+			visibility = smallerVisibility(visibility, 'home');
+		}
+
+		misskeyApi('notes/create', {
+			localOnly,
+			visibility,
+			renoteId: appearNote.id,
+		}).then((res) => {
+			os.toast(i18n.ts.renoted);
+			globalEvents.emit('notePosted', res.createdNote);
+		});
+	}
+}
+
+function renoteToCurrentChannel(props: RenoteMenuProps): void {
+	const appearNote = getAppearNote(props.note) ?? props.note;
+	if (appearNote.channel == null) return;
+	rippleRenoteButton(props.renoteButton);
+
+	if (!props.mock) {
+		misskeyApi('notes/create', {
+			renoteId: appearNote.id,
+			channelId: appearNote.channelId,
+		}).then((res) => {
+			os.toast(i18n.ts.renoted);
+			globalEvents.emit('notePosted', res.createdNote);
+		});
+	}
+}
+
+function renoteToOtherChannel(props: RenoteMenuProps, channel: Misskey.entities.Channel): void {
+	const appearNote = getAppearNote(props.note) ?? props.note;
+	rippleRenoteButton(props.renoteButton);
+
+	if (!props.mock) {
+		misskeyApi('notes/create', {
+			renoteId: appearNote.id,
+			channelId: channel.id,
+		}).then((res) => {
+			os.toast(i18n.tsx.renotedToX({ name: channel.name }));
+			globalEvents.emit('notePosted', res.createdNote);
+		});
+	}
+}
+
+export function performDefaultRenote(props: RenoteMenuProps): void {
+	const appearNote = getAppearNote(props.note) ?? props.note;
+	if (appearNote.channel != null && !appearNote.channel.allowRenoteToExternal) {
+		renoteToCurrentChannel(props);
+	} else {
+		renoteToTimeline(props);
+	}
+}
+
+export function getRenoteMenu(props: RenoteMenuProps) {
 	const appearNote = getAppearNote(props.note) ?? props.note;
 
 	const channelRenoteItems: MenuItem[] = [];
@@ -697,25 +912,7 @@ export function getRenoteMenu(props: {
 			text: i18n.ts.inChannelRenote,
 			icon: 'ti ti-repeat',
 			action: () => {
-				const el = props.renoteButton.value;
-				if (el && prefer.s.animation) {
-					const rect = el.getBoundingClientRect();
-					const x = rect.left + (el.offsetWidth / 2);
-					const y = rect.top + (el.offsetHeight / 2);
-					const { dispose } = os.popup(MkRippleEffect, { x, y }, {
-						end: () => dispose(),
-					});
-				}
-
-				if (!props.mock) {
-					misskeyApi('notes/create', {
-						renoteId: appearNote.id,
-						channelId: appearNote.channelId,
-					}).then((res) => {
-						os.toast(i18n.ts.renoted);
-						globalEvents.emit('notePosted', res.createdNote);
-					});
-				}
+				renoteToCurrentChannel(props);
 			},
 		}, {
 			text: i18n.ts.inChannelQuote,
@@ -736,35 +933,7 @@ export function getRenoteMenu(props: {
 			text: i18n.ts.renote,
 			icon: 'ti ti-repeat',
 			action: () => {
-				const el = props.renoteButton.value;
-				if (el && prefer.s.animation) {
-					const rect = el.getBoundingClientRect();
-					const x = rect.left + (el.offsetWidth / 2);
-					const y = rect.top + (el.offsetHeight / 2);
-					const { dispose } = os.popup(MkRippleEffect, { x, y }, {
-						end: () => dispose(),
-					});
-				}
-
-				const configuredVisibility = (prefer.s.rememberNoteVisibility ? store.s.visibility : prefer.s.defaultNoteVisibility) as (typeof Misskey.noteVisibilities)[number];
-				const localOnly = prefer.s.rememberNoteVisibility ? store.s.localOnly : prefer.s.defaultNoteLocalOnly;
-
-				let visibility: (typeof Misskey.noteVisibilities)[number] = appearNote.visibility as (typeof Misskey.noteVisibilities)[number];
-				visibility = smallerVisibility(visibility, configuredVisibility);
-				if (appearNote.channel?.isSensitive) {
-					visibility = smallerVisibility(visibility, 'home');
-				}
-
-				if (!props.mock) {
-					misskeyApi('notes/create', {
-						localOnly,
-						visibility,
-						renoteId: appearNote.id,
-					}).then((res) => {
-						os.toast(i18n.ts.renoted);
-						globalEvents.emit('notePosted', res.createdNote);
-					});
-				}
+				renoteToTimeline(props);
 			},
 		});
 
@@ -822,7 +991,7 @@ export function getRenoteMenu(props: {
 			});
 		}
 
-		if (!props.mock && !prefer.s.separateQuoteButton && !prefer.s.directRenote) {
+		if (!props.mock && !(prefer.s.separateQuoteButton && !prefer.s.directRenote) && !getEffectiveNoteFooterActions(prefer.s.noteFooterActions, prefer.s.showClipButtonInNoteFooter).includes('quote')) {
 			normalRenoteItems.push({
 				text: i18n.ts.quote,
 				icon: 'ti ti-quote',
@@ -844,25 +1013,7 @@ export function getRenoteMenu(props: {
 				}).map((channel) => ({
 					text: channel.name,
 					action: () => {
-						const el = props.renoteButton.value;
-						if (el && prefer.s.animation) {
-							const rect = el.getBoundingClientRect();
-							const x = rect.left + (el.offsetWidth / 2);
-							const y = rect.top + (el.offsetHeight / 2);
-							const { dispose } = os.popup(MkRippleEffect, { x, y }, {
-								end: () => dispose(),
-							});
-						}
-
-						if (!props.mock) {
-							misskeyApi('notes/create', {
-								renoteId: appearNote.id,
-								channelId: channel.id,
-							}).then((res) => {
-								os.toast(i18n.tsx.renotedToX({ name: channel.name }));
-								globalEvents.emit('notePosted', res.createdNote);
-							});
-						}
+						renoteToOtherChannel(props, channel);
 					},
 				}));
 			},

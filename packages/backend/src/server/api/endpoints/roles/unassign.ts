@@ -3,14 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Inject, Injectable } from '@nestjs/common';
-import { Brackets } from 'typeorm';
+import { Injectable } from '@nestjs/common';
 import { Endpoint } from '@/server/api/endpoint-base.js';
-import type { RoleAssignmentsRepository, RolesRepository } from '@/models/_.js';
-import { DI } from '@/di-symbols.js';
 import { ApiError } from '@/server/api/error.js';
-import { RoleService } from '@/core/RoleService.js';
-import { GlobalEventService } from '@/core/GlobalEventService.js';
+import { CommunityRoleError, CommunityRoleService } from '@/core/CommunityRoleService.js';
 
 export const meta = {
 	tags: ['role'],
@@ -48,42 +44,17 @@ export const paramDef = {
 @Injectable()
 export default class extends Endpoint<typeof meta, typeof paramDef> {
 	constructor(
-		@Inject(DI.roleAssignmentsRepository)
-		private roleAssignmentsRepository: RoleAssignmentsRepository,
-
-		@Inject(DI.rolesRepository)
-		private rolesRepository: RolesRepository,
-
-		private globalEventService: GlobalEventService,
-		private roleService: RoleService,
+		private communityRoleService: CommunityRoleService,
 	) {
 		super(meta, paramDef, async (ps, me) => {
-			const role = await this.rolesRepository.findOneBy({ id: ps.roleId });
-			if (role == null) {
-				throw new ApiError(meta.errors.noSuchRole);
-			}
-
-			if (role.permissionGroup !== 'Community') {
-				throw new ApiError(meta.errors.accessDenied);
-			}
-
-			const assignedCount = await this.roleAssignmentsRepository.createQueryBuilder('assign')
-				.where('assign.roleId = :roleId', { roleId: role.id })
-				.andWhere(new Brackets(qb => {
-					qb
-						.where('assign.expiresAt IS NULL')
-						.orWhere('assign.expiresAt > :now', { now: new Date() });
-				}))
-				.getCount();
-
-			if (assignedCount === 1) {
-				// 自動削除
-				await this.rolesRepository.delete({
-					id: ps.roleId,
-				});
-				this.globalEventService.publishInternalEvent('roleDeleted', role);
-			} else {
-				await this.roleService.unassign(me.id, role.id);
+			try {
+				await this.communityRoleService.leave(me, ps.roleId);
+			} catch (err) {
+				if (err instanceof CommunityRoleError) {
+					if (err.reason === 'noSuchRole') throw new ApiError(meta.errors.noSuchRole);
+					if (err.reason === 'notCommunityRole' || err.reason === 'notAssigned') throw new ApiError(meta.errors.accessDenied);
+				}
+				throw err;
 			}
 		});
 	}

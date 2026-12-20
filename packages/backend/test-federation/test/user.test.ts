@@ -1,7 +1,7 @@
-import { describe, test, beforeAll } from 'vitest';
+import { describe, test, beforeAll, vi } from 'vitest';
 import assert, { rejects, strictEqual } from 'node:assert';
 import * as Misskey from 'misskey-js';
-import { createAccount, deepStrictEqualWithExcludedFields, fetchAdmin, type LoginUser, resolveRemoteNote, resolveRemoteUser, sleep } from './utils.js';
+import { createAccount, deepStrictEqualWithExcludedFields, fetchAdmin, type LoginUser, resolveRemoteNote, resolveRemoteUser, sleep, waitForFollowers, waitForFollowing, waitForFollowRelation, WAIT_FOR_FEDERATION, WAIT_FOR_SLOW_FEDERATION } from './utils.js';
 
 const [aAdmin, bAdmin] = await Promise.all([
 	fetchAdmin('a.test'),
@@ -70,7 +70,10 @@ describe('User', () => {
 					alice.client.request('following/create', { userId: bobInA.id }),
 					bob.client.request('following/create', { userId: aliceInB.id }),
 				]);
-				await sleep();
+				await Promise.all([
+					waitForFollowRelation(alice, bob, 1),
+					waitForFollowRelation(bob, alice, 1),
+				]);
 			});
 
 			test('Visibility set public by default', async () => {
@@ -117,7 +120,12 @@ describe('User', () => {
 			});
 		});
 
-		describe('isCat is federated', () => {
+		describe.each([
+			{ prop: 'isCat', initial: false, update: { isCat: true }, expected: true },
+			{ prop: 'requireSigninToViewContents', initial: undefined, update: { requireSigninToViewContents: true }, expected: true },
+			{ prop: 'makeNotesFollowersOnlyBefore', initial: undefined, update: { makeNotesFollowersOnlyBefore: 1700000000 }, expected: 1700000000 },
+			{ prop: 'makeNotesHiddenBefore', initial: undefined, update: { makeNotesHiddenBefore: 1700000000 }, expected: 1700000000 },
+		] as const)('$prop is federated', ({ prop, initial, update, expected }) => {
 			let alice: LoginUser, bob: LoginUser;
 			let bobInA: Misskey.entities.UserDetailedNotMe, aliceInB: Misskey.entities.UserDetailedNotMe;
 
@@ -133,19 +141,22 @@ describe('User', () => {
 				]);
 			});
 
-			test('Not isCat for default', () => {
-				strictEqual(aliceInB.isCat, false);
+			test('Not set for default', () => {
+				strictEqual(aliceInB[prop], initial);
 			});
 
-			test('Becoming a cat is sent to their followers', async () => {
+			test('Change is sent to their followers', async () => {
 				await bob.client.request('following/create', { userId: aliceInB.id });
-				await sleep();
+				// Update は「配送時点のフォロワー」にしか配送されないので、
+				// フォローが a.test 側に反映されてから i/update する
+				await waitForFollowRelation(bob, alice, 1);
 
-				await alice.client.request('i/update', { isCat: true });
-				await sleep();
+				await alice.client.request('i/update', update);
 
-				const res = await bob.client.request('users/show', { userId: aliceInB.id });
-				strictEqual(res.isCat, true);
+				await vi.waitFor(async () => {
+					const res = await bob.client.request('users/show', { userId: aliceInB.id });
+					strictEqual(res[prop], expected);
+				}, WAIT_FOR_FEDERATION);
 			});
 		});
 
@@ -161,6 +172,7 @@ describe('User', () => {
 				aliceInB = await resolveRemoteUser('a.test', alice.id, bob);
 
 				await bob.client.request('following/create', { userId: aliceInB.id });
+				await waitForFollowRelation(bob, alice, 1);
 			});
 
 			test('Pinning localOnly Note is not delivered', async () => {
@@ -186,20 +198,23 @@ describe('User', () => {
 			test('Pinning normal Note is delivered', async () => {
 				pinnedNote = (await alice.client.request('notes/create', { text: 'a' })).createdNote;
 				await alice.client.request('i/pin', { noteId: pinnedNote.id });
-				await sleep();
 
-				const _aliceInB = await bob.client.request('users/show', { userId: aliceInB.id });
-				strictEqual(_aliceInB.pinnedNoteIds.length, 1);
+				const _aliceInB = await vi.waitFor(async () => {
+					const _aliceInB = await bob.client.request('users/show', { userId: aliceInB.id });
+					strictEqual(_aliceInB.pinnedNoteIds.length, 1);
+					return _aliceInB;
+				}, WAIT_FOR_FEDERATION);
 				const pinnedNoteInB = await resolveRemoteNote('a.test', pinnedNote.id, bob);
 				strictEqual(_aliceInB.pinnedNotes[0].id, pinnedNoteInB.id);
 			});
 
 			test('Unpinning normal Note is delivered', async () => {
 				await alice.client.request('i/unpin', { noteId: pinnedNote.id });
-				await sleep();
 
-				const _aliceInB = await bob.client.request('users/show', { userId: aliceInB.id });
-				strictEqual(_aliceInB.pinnedNoteIds.length, 0);
+				await vi.waitFor(async () => {
+					const _aliceInB = await bob.client.request('users/show', { userId: aliceInB.id });
+					strictEqual(_aliceInB.pinnedNoteIds.length, 0);
+				}, WAIT_FOR_FEDERATION);
 			});
 		});
 	});
@@ -224,7 +239,7 @@ describe('User', () => {
 			beforeAll(async () => {
 				await alice.client.request('following/create', { userId: bobInA.id });
 
-				await sleep();
+				await waitForFollowRelation(alice, bob, 1);
 			});
 
 			test('Check consistency with `users/following` and `users/followers` endpoints', async () => {
@@ -247,7 +262,7 @@ describe('User', () => {
 			beforeAll(async () => {
 				await alice.client.request('following/delete', { userId: bobInA.id });
 
-				await sleep();
+				await waitForFollowRelation(alice, bob, 0);
 			});
 
 			test('Check consistency with `users/following` and `users/followers` endpoints', async () => {
@@ -268,6 +283,13 @@ describe('User', () => {
 	});
 
 	describe('Follow requests', () => {
+		async function waitForFollowRequests(followee: LoginUser, count: number): Promise<void> {
+			await vi.waitFor(async () => {
+				const requests = await followee.client.request('following/requests/list', {});
+				strictEqual(requests.length, count);
+			}, WAIT_FOR_FEDERATION);
+		}
+
 		let alice: LoginUser, bob: LoginUser;
 		let bobInA: Misskey.entities.UserDetailedNotMe, aliceInB: Misskey.entities.UserDetailedNotMe;
 
@@ -289,7 +311,7 @@ describe('User', () => {
 			describe('Bob sends follow request to Alice', () => {
 				beforeAll(async () => {
 					await bob.client.request('following/create', { userId: aliceInB.id });
-					await sleep();
+					await waitForFollowRequests(alice, 1);
 				});
 
 				test('Alice should have a request', async () => {
@@ -303,7 +325,7 @@ describe('User', () => {
 			describe('Alice cancels it', () => {
 				beforeAll(async () => {
 					await bob.client.request('following/requests/cancel', { userId: aliceInB.id });
-					await sleep();
+					await waitForFollowRequests(alice, 0);
 				});
 
 				test('Alice should have no requests', async () => {
@@ -316,20 +338,21 @@ describe('User', () => {
 		describe('Send follow request from Bob to Alice and reject', () => {
 			beforeAll(async () => {
 				await bob.client.request('following/create', { userId: aliceInB.id });
-				await sleep();
+				await waitForFollowRequests(alice, 1);
 
 				await alice.client.request('following/requests/reject', { userId: bobInA.id });
-				await sleep();
+				await vi.waitFor(async () => {
+					const sent = await bob.client.request('following/requests/sent', {});
+					strictEqual(sent.length, 0);
+				}, WAIT_FOR_FEDERATION);
 			});
 
 			test('Bob should have no requests', async () => {
-				await rejects(
-					async () => await bob.client.request('following/requests/cancel', { userId: aliceInB.id }),
-					(err: any) => {
-						strictEqual(err.code, 'FOLLOW_REQUEST_NOT_FOUND');
-						return true;
-					},
-				);
+				// fork仕様: 存在しないフォローリクエストのcancelはFOLLOW_REQUEST_NOT_FOUNDにならず
+				// 冪等に成功する（自動拒否機能との整合のため。UserFollowingService.cancelFollowRequest）
+				await bob.client.request('following/requests/cancel', { userId: aliceInB.id });
+				const sent = await bob.client.request('following/requests/sent', {});
+				strictEqual(sent.length, 0);
 			});
 
 			test('Bob doesn\'t follow Alice', async () => {
@@ -341,10 +364,10 @@ describe('User', () => {
 		describe('Send follow request from Bob to Alice and accept', () => {
 			beforeAll(async () => {
 				await bob.client.request('following/create', { userId: aliceInB.id });
-				await sleep();
+				await waitForFollowRequests(alice, 1);
 
 				await alice.client.request('following/requests/accept', { userId: bobInA.id });
-				await sleep();
+				await waitForFollowing(bob, 1);
 			});
 
 			test('Bob follows Alice', async () => {
@@ -375,16 +398,10 @@ describe('User', () => {
 
 			test('Bob follows Alice, and Alice deleted themself', async () => {
 				await bob.client.request('following/create', { userId: aliceInB.id });
-				await sleep();
-
-				const followers = await alice.client.request('users/followers', { userId: alice.id });
-				strictEqual(followers.length, 1); // followed by Bob
+				await waitForFollowRelation(bob, alice, 1); // followed by Bob
 
 				await alice.client.request('i/delete-account', { password: alice.password });
-				await sleep();
-
-				const following = await bob.client.request('users/following', { userId: bob.id });
-				strictEqual(following.length, 0); // no following relation
+				await waitForFollowing(bob, 0, WAIT_FOR_SLOW_FEDERATION); // no following relation
 
 				await rejects(
 					async () => await bob.client.request('following/create', { userId: aliceInB.id }),
@@ -414,13 +431,12 @@ describe('User', () => {
 
 			test('Bob follows Alice, then Alice gets deleted in B server', async () => {
 				await bob.client.request('following/create', { userId: aliceInB.id });
-				await sleep();
-
-				const followers = await alice.client.request('users/followers', { userId: alice.id });
-				strictEqual(followers.length, 1); // followed by Bob
+				await waitForFollowRelation(bob, alice, 1); // followed by Bob
 
 				await bAdmin.client.request('admin/delete-account', { userId: aliceInB.id });
-				await sleep();
+
+				// 削除時にdanglingなフォロー関係が解消される (Undo FollowがAにも配送されるため両側で消えるのを待つ)
+				await waitForFollowRelation(bob, alice, 0, WAIT_FOR_SLOW_FEDERATION);
 
 				/**
 				 * FIXME: remote account is not deleted!
@@ -429,16 +445,9 @@ describe('User', () => {
 				const deletedAlice = await bob.client.request('users/show', { userId: aliceInB.id });
 				assert(deletedAlice.id, aliceInB.id);
 
-				// TODO: why still following relation?
-				const following = await bob.client.request('users/following', { userId: bob.id });
-				strictEqual(following.length, 1);
-				await rejects(
-					async () => await bob.client.request('following/create', { userId: aliceInB.id }),
-					(err: any) => {
-						strictEqual(err.code, 'ALREADY_FOLLOWING');
-						return true;
-					},
-				);
+				// NOTE: ローカル管理者によるリモートアカウントの削除はsoft削除(行はisDeleted=trueで残る)のため、
+				//       Bは削除済みのコピーを持つユーザーのAcceptを署名検証の段階で受理できず、再フォローは成立しない。
+				//       (物理削除されないのは upstream #14728 としても知られる意図的な挙動)
 			});
 
 			test('Alice tries to follow Bob, but it is not processed', async () => {
@@ -473,16 +482,10 @@ describe('User', () => {
 
 			test('Bob follows Alice, and Alice gets suspended, there is no following relation, and Bob fails to follow again', async () => {
 				await bob.client.request('following/create', { userId: aliceInB.id });
-				await sleep();
-
-				const followers = await alice.client.request('users/followers', { userId: alice.id });
-				strictEqual(followers.length, 1); // followed by Bob
+				await waitForFollowRelation(bob, alice, 1); // followed by Bob
 
 				await aAdmin.client.request('admin/suspend-user', { userId: alice.id });
-				await sleep();
-
-				const following = await bob.client.request('users/following', { userId: bob.id });
-				strictEqual(following.length, 0); // no following relation
+				await waitForFollowing(bob, 0, WAIT_FOR_SLOW_FEDERATION); // no following relation
 
 				await rejects(
 					async () => await bob.client.request('following/create', { userId: aliceInB.id }),
@@ -497,8 +500,9 @@ describe('User', () => {
 				await aAdmin.client.request('admin/unsuspend-user', { userId: alice.id });
 				await sleep();
 
+				// Bサーバー側でフォロー関係が解消され、Undo Followが配送されるためA側の関係も消える
 				const followers = await alice.client.request('users/followers', { userId: alice.id });
-				strictEqual(followers.length, 1); // FIXME: followers are not deleted??
+				strictEqual(followers.length, 0);
 
 				/**
 				 * FIXME: still rejected!
@@ -513,25 +517,35 @@ describe('User', () => {
 					},
 				);
 
-				// FIXME: resolving also fails
-				await rejects(
-					async () => await resolveRemoteUser('a.test', alice.id, bob),
-					(err: any) => {
-						strictEqual(err.code, 'INTERNAL_ERROR');
-						return true;
-					},
-				);
+				// キャッシュ無効化の修正により、物理削除の完了後はリモート解決が成功するようになった
+				// (完了前はisDeleted行への条件付き更新に失敗するため、成功するまで待機する)
+				await vi.waitFor(async () => {
+					const resolved = await resolveRemoteUser('a.test', alice.id, bob);
+					strictEqual(resolved.username, alice.username);
+				}, WAIT_FOR_SLOW_FEDERATION);
 			});
 
 			/**
 			 * instead of simple unsuspension, let's tell existence by following from Alice
 			 */
 			test('Alice can follow Bob', async () => {
+				// BではDeleteアクティビティの処理で古いaliceInB行がisDeleted=trueにされ、deleteAccountジョブの完了で物理削除される。
+				// 行が残っている間は再解決がupdatePersonの条件付き更新(isDeleted行は対象外)に失敗し、
+				// AliceからのFollowが「failed to resolve user」としてリトライなしで捨てられてしまうため、行の削除を待ってからフォローする。
+				await vi.waitFor(async () => {
+					await rejects(
+						async () => await bob.client.request('users/show', { userId: aliceInB.id }),
+						(err: any) => {
+							strictEqual(err.code, 'NO_SUCH_USER');
+							return true;
+						},
+					);
+				}, WAIT_FOR_SLOW_FEDERATION);
+
 				await alice.client.request('following/create', { userId: bobInA.id });
-				await sleep();
+				await waitForFollowers(bob, 1, WAIT_FOR_SLOW_FEDERATION); // followed by Alice
 
 				const bobFollowers = await bob.client.request('users/followers', { userId: bob.id });
-				strictEqual(bobFollowers.length, 1); // followed by Alice
 				assert(bobFollowers[0].follower != null);
 				const renewedaliceInB = bobFollowers[0].follower;
 				assert(aliceInB.username === renewedaliceInB.username);
@@ -543,19 +557,11 @@ describe('User', () => {
 
 				// Bob tries to follow Alice
 				await bob.client.request('following/create', { userId: renewedaliceInB.id });
-				await sleep();
+				await waitForFollowers(alice, 1, WAIT_FOR_SLOW_FEDERATION);
 
-				const aliceFollowers = await alice.client.request('users/followers', { userId: alice.id });
-				strictEqual(aliceFollowers.length, 1);
-
-				// FIXME: but resolving still fails ...
-				await rejects(
-					async () => await resolveRemoteUser('a.test', alice.id, bob),
-					(err: any) => {
-						strictEqual(err.code, 'INTERNAL_ERROR');
-						return true;
-					},
-				);
+				// 再作成されたユーザーのリモート解決は成功する
+				const resolved = await resolveRemoteUser('a.test', alice.id, bob);
+				strictEqual(resolved.username, alice.username);
 			});
 		});
 	});

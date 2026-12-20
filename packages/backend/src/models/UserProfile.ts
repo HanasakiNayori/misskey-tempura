@@ -65,6 +65,13 @@ export class MiUserProfile {
 		value: string;
 	}[];
 
+	// 承認待ちで作成されたアカウントに、承認完了時に付与するロールのID一覧。
+	// 承認制でない登録や承認完了後は空。
+	@Column('varchar', {
+		length: 128, array: true, default: '{}',
+	})
+	public pendingApprovalRoleIds: string[];
+
 	@Column('varchar', {
 		array: true,
 		default: '{}',
@@ -177,7 +184,7 @@ export class MiUserProfile {
 
 	@Column('varchar', {
 		length: 128, nullable: true,
-		comment: 'The password hash of the User. It will be null if the origin of the user is local.',
+		comment: 'The password hash of the User. It will be null if the origin of the user is remote.',
 	})
 	public password: string | null;
 
@@ -204,6 +211,12 @@ export class MiUserProfile {
 		default: false,
 	})
 	public autoAcceptFollowed: boolean;
+
+	@Column('integer', { nullable: true })
+	public followApprovalLocalSeconds: number | null;
+
+	@Column('integer', { nullable: true })
+	public followApprovalRemoteSeconds: number | null;
 
 	@Column('boolean', {
 		default: false,
@@ -307,6 +320,12 @@ export class MiUserProfile {
 		comment: 'List of instances muted by the user.',
 	})
 	public mutedInstances: string[];
+
+	@Column('jsonb', {
+		default: [],
+		comment: 'List of instances blocked by the user.',
+	})
+	public blockedInstances: string[];
 
 	@Column('jsonb', {
 		default: {},

@@ -80,7 +80,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 							<MkAcct :user="appearNote.user"/>
 						</div>
 						<div v-if="appearNote.user.badgeRoles" :class="$style.noteHeaderBadgeRoles">
-							<img v-for="(role, i) in appearNote.user.badgeRoles" :key="i" v-tooltip="role.name" :class="$style.noteHeaderBadgeRole" :src="role.iconUrl!"/>
+							<img v-for="(role, i) in appearNote.user.badgeRoles" :key="i" v-tooltip="role.name" :class="$style.noteHeaderBadgeRole" :src="getProxiedImageUrl(role.iconUrl!, 'preview')"/>
 						</div>
 					</div>
 					<MkInstanceTicker v-if="!prefer.s.enableFirefishLikeNoteUI && showTicker" :host="appearNote.user.host" :instance="appearNote.user.instance"/>
@@ -129,12 +129,12 @@ SPDX-License-Identifier: AGPL-3.0-only
 					<div v-if="translating || translation" :class="$style.translation">
 						<MkLoading v-if="translating" mini/>
 						<div v-else-if="translation">
-							<b>{{ i18n.tsx.translatedFrom({ x: translation.sourceLang }) }}: </b>
+							<b>{{ translation.sourceLang === llmTranslationSourceLang ? i18n.ts._llm.translatedByLlm : i18n.tsx.translatedFrom({ x: translation.sourceLang }) }}: </b>
 							<Mfm :text="translation.text" :author="appearNote.user" :nyaize="'respect'" :emojiUrls="appearNote.emojis" class="_selectable"/>
 						</div>
 					</div>
 					<div v-if="appearNote.files && appearNote.files.length > 0">
-						<MkMediaList ref="galleryEl" :mediaList="appearNote.files"/>
+						<MkMediaList ref="galleryEl" :mediaList="appearNote.files" :user="appearNote.user"/>
 					</div>
 					<MkPoll
 						v-if="appearNote.poll"
@@ -176,51 +176,31 @@ SPDX-License-Identifier: AGPL-3.0-only
 					:reactions="$appearNote.reactions"
 					:reactionEmojis="$appearNote.reactionEmojis"
 					:myReaction="$appearNote.myReaction"
+				:myReactions="$appearNote.myReactions"
 					:noteId="appearNote.id"
 				/>
-				<button class="_button" :class="$style.noteFooterButton" @click="reply()">
-					<i class="ti ti-arrow-back-up"></i>
-					<p v-if="appearNote.repliesCount > 0" :class="$style.noteFooterButtonCount">{{ number(appearNote.repliesCount) }}</p>
-				</button>
-				<button
-					v-if="canRenote"
-					ref="renoteButton"
-					class="_button"
-					:class="$style.noteFooterButton"
-					@mousedown.prevent="renote()"
-				>
-					<i class="ti ti-repeat"></i>
-					<p v-if="appearNote.renoteCount > 0" :class="$style.noteFooterButtonCount">{{ number(appearNote.renoteCount) }}</p>
-				</button>
-				<button v-else class="_button" :class="$style.noteFooterButton" disabled>
-					<i class="ti ti-ban"></i>
-				</button>
-				<button v-if="!prefer.s.directRenote && prefer.s.separateQuoteButton && canRenote" ref="quoteButton" v-tooltiop="i18n.ts.quote" :class="$style.noteFooterButton" class="_button" @click="quote()">
+				<button v-if="!actions.includes('quote') && !prefer.s.directRenote && prefer.s.separateQuoteButton && canRenote" ref="quoteButton" v-tooltip="i18n.ts.quote" :class="$style.noteFooterButton" class="_button" @click="quote()">
 					<i class="ti ti-quote"></i>
 				</button>
-				<button v-else-if="!prefer.s.directRenote && prefer.s.separateQuoteButton && !canRenote" :class="$style.noteFooterButton" class="_button" disabled>
-					<i class="ti ti-ban"></i>
-				</button>
-				<button v-if="appearNote.reactionAcceptance !== 'likeOnly' && $appearNote.myReaction == null && prefer.s.showLikeButton" ref="heartReactButton" v-tooltip="i18n.ts.like" :class="$style.noteFooterButton" class="_button" @click="toggleHeartReact()">
-					<i class="ti ti-heart"></i>
-				</button>
-				<button v-if="prefer.s.showFavoriteButton" ref="favoriteButton" v-tooltip="i18n.ts.favorite" :class="$style.noteFooterButton" class="_button" @click="toggleFavorite()">
+				<button v-if="!actions.includes('favorite') && prefer.s.showFavoriteButton" ref="favoriteButton" v-tooltip="i18n.ts.favorite" :class="$style.noteFooterButton" class="_button" @click="toggleFavorite()">
 					<i v-if="isFavorited" class="ti ti-star-filled" style="color: var(--MI_THEME-accent);"></i>
 					<i v-else class="ti ti-star"></i>
 				</button>
-				<button ref="reactButton" :class="$style.noteFooterButton" class="_button" @click="toggleReact()">
-					<i v-if="appearNote.reactionAcceptance === 'likeOnly' && $appearNote.myReaction != null" class="ti ti-heart-filled" style="color: var(--MI_THEME-love);"></i>
-					<i v-else-if="$appearNote.myReaction != null" class="ti ti-mood-minus" style="color: var(--MI_THEME-accent);"></i>
-					<i v-else-if="appearNote.reactionAcceptance === 'likeOnly'" class="ti ti-heart"></i>
-					<i v-else class="ti ti-mood-plus"></i>
-					<p v-if="(appearNote.reactionAcceptance === 'likeOnly' || prefer.s.showReactionsCount) && $appearNote.reactionCount > 0" :class="$style.noteFooterButtonCount">{{ number($appearNote.reactionCount) }}</p>
-				</button>
-				<button v-if="prefer.s.showClipButtonInNoteFooter" ref="clipButton" class="_button" :class="$style.noteFooterButton" @mousedown.prevent="clip()">
-					<i class="ti ti-paperclip"></i>
-				</button>
-				<button ref="menuButton" class="_button" :class="$style.noteFooterButton" @mousedown.prevent="showMenu()">
-					<i class="ti ti-dots"></i>
-				</button>
+				<MkNoteFooter
+					:note="appearNote"
+					:reactiveNote="$appearNote"
+					:canRenote="canRenote"
+					:buttonClass="$style.noteFooterButton"
+					:countClass="$style.noteFooterButtonCount"
+					:registerButtonRef="registerFooterButtonRef"
+					@reply="reply()"
+					@renote="renote()"
+					@toggleReact="toggleReact()"
+					@toggleHeartReact="toggleHeartReact()"
+					@clip="clip()"
+					@menu="showMenu()"
+					@menuAction="runFooterMenuAction"
+				/>
 			</footer>
 		</article>
 		<div :class="$style.tabsWrapper">
@@ -239,7 +219,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 				<MkNoteSub v-for="note in replies" :key="note.id" :note="note" :class="$style.reply" :detail="true"/>
 			</div>
 			<div v-else-if="tab === 'renotes'" :class="$style.tab_renotes">
-				<MkPagination :paginator="renotesPaginator" :forceDisableInfiniteScroll="true">
+				<MkPagination :paginator="renotesPaginator" :pullToRefresh="false" :forceDisableInfiniteScroll="true">
 					<template #default="{ items }">
 						<div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); grid-gap: 12px;">
 							<MkA v-for="item in items" :key="item.id" :to="userPage(item.user)">
@@ -266,7 +246,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 						<span v-if="!hideReactionCount" style="margin-left: 4px;">{{ $appearNote.reactions[reaction] }}</span>
 					</button>
 				</div>
-				<MkPagination v-if="reactionTabType" :key="reactionTabType" :paginator="reactionsPaginator" :forceDisableInfiniteScroll="true">
+				<MkPagination v-if="reactionTabType" :key="reactionTabType" :paginator="reactionsPaginator" :pullToRefresh="false" :forceDisableInfiniteScroll="true">
 					<template #default="{ items }">
 						<div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); grid-gap: 12px;">
 							<MkA v-for="item in items" :key="item.id" :to="userPage(item.user)">
@@ -280,7 +260,17 @@ SPDX-License-Identifier: AGPL-3.0-only
 	</template>
 </div>
 <div v-else-if="muted" class="_panel" :class="$style.muted" @click="muted = false">
-	<I18n :src="i18n.ts.userSaysSomething" tag="small">
+	<I18n v-if="aiTlFilterMuted != null" :src="i18n.ts.userSaysSomethingAiFiltered" tag="small">
+		<template #name>
+			<MkA v-user-preview="appearNote.userId" :to="userPage(appearNote.user)">
+				<MkUserName :user="appearNote.user"/>
+			</MkA>
+		</template>
+		<template #reason>
+			{{ aiTlFilterMuted?.reason }}
+		</template>
+	</I18n>
+	<I18n v-else :src="i18n.ts.userSaysSomething" tag="small">
 		<template #name>
 			<MkA v-user-preview="appearNote.userId" :to="userPage(appearNote.user)">
 				<MkUserName :user="appearNote.user"/>
@@ -296,17 +286,17 @@ import * as Misskey from 'misskey-js';
 import { useNote } from '@/composables/use-note.js';
 import { prefer } from '@/preferences.js';
 import { i18n } from '@/i18n.js';
-import { userPage } from '@/filters/user.js';
-import { notePage } from '@/filters/note.js';
+import { userPage } from '@@/js/user.js';
+import { notePage } from '@@/js/note.js';
 import { isEnabledUrlPreview } from '@/utility/url-preview.js';
 import { Paginator } from '@/utility/paginator.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { pleaseLogin } from '@/utility/please-login.js';
+import { getProxiedImageUrl } from '@/utility/media-proxy.js';
 import { showMovedDialog } from '@/utility/show-moved-dialog.js';
 import { useTooltip } from '@/composables/use-tooltip.js';
 import * as os from '@/os.js';
 import { $i } from '@/i.js';
-import number from '@/filters/number.js';
 import { DI } from '@/di.js';
 import type { Keymap } from '@/utility/hotkey.js';
 
@@ -324,10 +314,14 @@ import MkPagination from '@/components/MkPagination.vue';
 import MkReactionIcon from '@/components/MkReactionIcon.vue';
 import MkButton from '@/components/MkButton.vue';
 import MkDeliveryTargetsDisplay from '@/components/MkDeliveryTargetsDisplay.vue';
+import MkNoteFooter from '@/components/MkNoteFooter.vue';
+import { llmTranslationSourceLang } from '@/utility/tempura-script/note-translation.js';
+import { getEffectiveNoteFooterActions } from '@/utility/note-footer.js';
+import type { NoteFooterActionKey } from '@/utility/note-footer.js';
 
 const props = withDefaults(defineProps<{
 	note: Misskey.entities.Note;
-	initialTab?: string;
+	initialTab?: 'replies' | 'renotes' | 'quotes' | 'reactions';
 }>(), {
 	initialTab: 'replies',
 });
@@ -337,14 +331,14 @@ const inChannel = inject(DI.inChannel, null);
 
 // Template Refsの定義
 const rootEl = useTemplateRef('rootEl');
-const menuButton = useTemplateRef('menuButton');
-const renoteButton = useTemplateRef('renoteButton');
+const menuButton = ref<HTMLElement | null>(null);
+const renoteButton = ref<HTMLElement | null>(null);
 const renoteTime = useTemplateRef('renoteTime');
-const reactButton = useTemplateRef('reactButton');
-const heartReactButton = useTemplateRef('heartReactButton');
-const clipButton = useTemplateRef('clipButton');
-const favButton = useTemplateRef('favButton');
-const quoteButton = useTemplateRef('quoteButton');
+const reactButton = ref<HTMLElement | null>(null);
+const heartReactButton = ref<HTMLElement | null>(null);
+const clipButton = ref<HTMLElement | null>(null);
+const quoteButton = useTemplateRef<HTMLElement>('quoteButton');
+const actions = computed(() => getEffectiveNoteFooterActions(prefer.s.noteFooterActions, prefer.s.showClipButtonInNoteFooter));
 const galleryEl = useTemplateRef('galleryEl');
 const deliveryTargetsIcon = useTemplateRef('deliveryTargetsIcon');
 
@@ -360,6 +354,7 @@ const {
 	translating,
 	translation,
 	muted,
+	aiTlFilterMuted,
 	canRenote,
 	isMyRenote,
 	parsed,
@@ -379,12 +374,14 @@ const {
 	onContextmenu,
 	showMenu,
 	clip,
+	runFooterMenuAction,
 	showRenoteMenu,
 	focus,
 	blur,
 } = useNote(props, {
 	rootEl,
 	menuButton,
+	quoteButton,
 	renoteButton,
 	renoteTime,
 	reactButton,
@@ -393,6 +390,27 @@ const {
 }, {
 	inChannel,
 });
+
+function registerFooterButtonRef(action: NoteFooterActionKey, el: unknown) {
+	const element = el as HTMLElement | null;
+	switch (action) {
+		case 'renote':
+			renoteButton.value = element;
+			break;
+		case 'like':
+			heartReactButton.value = element;
+			break;
+		case 'reaction':
+			reactButton.value = element;
+			break;
+		case 'clip':
+			clipButton.value = element;
+			break;
+		case 'menu':
+			menuButton.value = element;
+			break;
+	}
+}
 
 // provide
 provide(DI.mfmEmojiReactCallback, reactViaMfmEmoji);
@@ -479,7 +497,7 @@ function loadConversation() {
 
 // MkNoteDetailed固有: 返信時はチャンネルを引き継がない
 async function reply() {
-	const isLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext.value });
+	const isLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext });
 	if (!isLoggedIn) return;
 
 	showMovedDialog();

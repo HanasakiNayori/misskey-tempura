@@ -14,16 +14,16 @@ import { lookup } from '@/utility/lookup.js';
 import * as os from '@/os.js';
 import { i18n } from '@/i18n.js';
 import { unisonReload } from '@/utility/unison-reload.js';
+import { llmActiveTasks } from '@/utility/tempura-script/llm/task-center.js';
 
-const roleManager = async () => {
-	try {
-		await os.popup(
-			defineAsyncComponent(() => import('@/pages/role-add-dialog.vue')),
-			{},
-		);
-	} catch (error) {
-		console.error(error);
-	}
+const roleManager = () => {
+	const { dispose } = os.popup(
+		defineAsyncComponent(() => import('@/pages/role-add-dialog.vue')),
+		{},
+		{
+			closed: () => dispose(),
+		},
+	);
 };
 
 export const navbarItemDef = reactive<{
@@ -210,7 +210,7 @@ export const navbarItemDef = reactive<{
 		action: (ev) => {
 			roleManager();
 		},
-		show: computed(() => $i != null && $i.policies.canAddRoles),
+		show: computed(() => $i != null && ($i.policies.canAddRoles || $i.policies.canCreateRole)),
 	},
 	reactionStats: {
 		title: i18n.ts._reactionStats.reactionStats,
@@ -221,7 +221,7 @@ export const navbarItemDef = reactive<{
 		title: i18n.ts._makePrivate.bulkText,
 		icon: 'ti ti-eye-off',
 		to: '/my/make-private-many',
-		show: computed(() => $i != null && $i.policies.canUseMakePrivate),
+		show: computed(() => $i != null && (($i.policies.canUseMakePrivate ?? false) || $i.isAdmin)),
 	},
 	followHistory: {
 		title: i18n.ts._followHistory.title,
@@ -234,6 +234,14 @@ export const navbarItemDef = reactive<{
 		icon: 'ti ti-history-toggle',
 		to: '/my/follow-requests-history',
 		show: computed(() => $i != null && $i.policies.canReadFollowHistory),
+	},
+	llmTasks: {
+		title: i18n.ts._llm.taskCenter,
+		icon: 'ti ti-brain',
+		to: '/my/llm-tasks',
+		show: computed(() => $i != null),
+		indicated: computed(() => $i != null && llmActiveTasks.value.length > 0),
+		indicateValue: computed(() => llmActiveTasks.value.length > 0 ? llmActiveTasks.value.length.toString() : ''),
 	},
 	cacheClear: {
 		title: i18n.ts.clearCache,

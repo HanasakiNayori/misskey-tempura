@@ -7,6 +7,8 @@ import { Inject, Injectable } from '@nestjs/common';
 import type { UsersRepository, PollsRepository, PollVotesRepository } from '@/models/_.js';
 import type { MiRemoteUser } from '@/models/User.js';
 import { IdService } from '@/core/IdService.js';
+import { CacheService } from '@/core/CacheService.js';
+import { shouldHideNoteByTime } from '@/misc/should-hide-note-by-time.js';
 import { Endpoint } from '@/server/api/endpoint-base.js';
 import { GetterService } from '@/server/api/GetterService.js';
 import { QueueService } from '@/core/QueueService.js';
@@ -15,6 +17,7 @@ import { ApRendererService } from '@/core/activitypub/ApRendererService.js';
 import { GlobalEventService } from '@/core/GlobalEventService.js';
 import { DI } from '@/di-symbols.js';
 import { UserBlockingService } from '@/core/UserBlockingService.js';
+import { NoteEntityService } from '@/core/entities/NoteEntityService.js';
 import { ApiError } from '../../../error.js';
 
 export const meta = {
@@ -57,6 +60,12 @@ export const meta = {
 			id: '1022a357-b085-4054-9083-8f8de358337e',
 		},
 
+		noteNotAccessibleForYou: {
+			message: 'Note not accessible for you.',
+			code: 'NOTE_NOT_ACCESSIBLE_FOR_YOU',
+			id: '759d8f23-4585-41d2-8303-f1be20b25198',
+		},
+
 		youHaveBeenBlocked: {
 			message: 'You cannot vote this poll because you have been blocked by this user.',
 			code: 'YOU_HAVE_BEEN_BLOCKED',
@@ -89,12 +98,14 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 		private pollVotesRepository: PollVotesRepository,
 
 		private idService: IdService,
+		private cacheService: CacheService,
 		private getterService: GetterService,
 		private queueService: QueueService,
 		private pollService: PollService,
 		private apRendererService: ApRendererService,
 		private globalEventService: GlobalEventService,
 		private userBlockingService: UserBlockingService,
+		private noteEntityService: NoteEntityService,
 	) {
 		super(meta, paramDef, async (ps, me) => {
 			const createdAt = new Date();
@@ -104,6 +115,24 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				if (err.id === '9725d0ce-ba28-4dde-95a7-2cbb2c15de24') throw new ApiError(meta.errors.noSuchNote);
 				throw err;
 			});
+
+			// 時限で非表示・フォロワー限定に降格されるノートは、降格後の公開範囲で判定する
+			// (notes/reactions と同じ扱い。生の公開範囲のままだと期限を過ぎたアンケートに投票できる)
+			const noteCreatedAt = this.idService.parse(note.id).date.toISOString();
+			const author = await this.cacheService.findUserById(note.userId);
+			if (me.id !== note.userId && shouldHideNoteByTime(author.makeNotesHiddenBefore, noteCreatedAt)) {
+				throw new ApiError(meta.errors.noSuchNote);
+			}
+			const effectiveNote = me.id !== note.userId &&
+				(note.visibility === 'public' || note.visibility === 'public_non_ltl' || note.visibility === 'home') &&
+				shouldHideNoteByTime(author.makeNotesFollowersOnlyBefore, noteCreatedAt)
+				? { ...note, visibility: 'followers' as const }
+				: note;
+
+			// check visibility
+			if (!await this.noteEntityService.isVisibleForMe(effectiveNote, me.id)) {
+				throw new ApiError(meta.errors.noteNotAccessibleForYou);
+			}
 
 			if (!note.hasPoll) {
 				throw new ApiError(meta.errors.noPoll);
@@ -153,7 +182,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 
 			// Increment votes count
 			const index = ps.choice + 1; // In SQL, array index is 1 based
-			await this.pollsRepository.query(`UPDATE poll SET votes[${index}] = votes[${index}] + 1 WHERE "noteId" = '${poll.noteId}'`);
+			await this.pollsRepository.query('UPDATE poll SET votes[$1] = votes[$1] + 1 WHERE "noteId" = $2', [index, poll.noteId]);
 
 			this.globalEventService.publishNoteStream(note, 'pollVoted', {
 				choice: ps.choice,

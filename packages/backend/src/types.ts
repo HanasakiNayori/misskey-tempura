@@ -28,6 +28,7 @@
  * loginFailed - ログインに失敗
  * createToken - トークン作成
  * llmModerationQueue - LLMモデレーションキューの通知
+ * llmJobCompleted - LLMバックグラウンドジョブが完了した
  * app - アプリ通知
  * test - テスト通知（サーバー側）
  */
@@ -56,6 +57,7 @@ export const notificationTypes = [
 	'loginFailed',
 	'createToken',
 	'llmModerationQueue',
+	'llmJobCompleted',
 	'app',
 	'test',
 ] as const;
@@ -96,6 +98,7 @@ export const moderationLogTypes = [
 	'updateServerSettings',
 	'suspend',
 	'unsuspend',
+	'clearSuspiciousLoginFlag',
 	'updateUserName',
 	'updateUserNote',
 	'sendNotification',
@@ -184,6 +187,11 @@ export type ModerationLogPayloads = {
 		reason: string | null;
 	};
 	unsuspend: {
+		userId: string;
+		userUsername: string;
+		userHost: string | null;
+	};
+	clearSuspiciousLoginFlag: {
 		userId: string;
 		userUsername: string;
 		userHost: string | null;

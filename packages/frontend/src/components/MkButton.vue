@@ -102,31 +102,40 @@ function calcCircleScale(boxW: number, boxH: number, circleCenterX: number, circ
 }
 
 function onMousedown(evt: MouseEvent): void {
+	if (ripples.value == null) return;
+
 	const target = evt.target! as HTMLElement;
 	const rect = target.getBoundingClientRect();
 
 	const ripple = window.document.createElement('div');
-	ripple.classList.add(ripples.value!.dataset.childrenClass!);
+	ripple.classList.add(ripples.value.dataset.childrenClass!);
 	ripple.style.top = (evt.clientY - rect.top - 1).toString() + 'px';
 	ripple.style.left = (evt.clientX - rect.left - 1).toString() + 'px';
 
-	ripples.value!.appendChild(ripple);
+	ripples.value.appendChild(ripple);
 
 	const circleCenterX = evt.clientX - rect.left;
 	const circleCenterY = evt.clientY - rect.top;
 
 	const scale = calcCircleScale(target.clientWidth, target.clientHeight, circleCenterX, circleCenterY);
 
-	window.setTimeout(() => {
-		ripple.style.transform = 'scale(' + (scale / 2) + ')';
-	}, 1);
-	window.setTimeout(() => {
-		ripple.style.transition = 'all 1s ease';
-		ripple.style.opacity = '0';
-	}, 1000);
-	window.setTimeout(() => {
-		if (ripples.value) ripples.value.removeChild(ripple);
-	}, 2000);
+	ripple.animate({
+		transform: ['scale(1)', `scale(${scale / 2})`],
+	}, {
+		duration: 500,
+		easing: 'cubic-bezier(0,.5,0,1)',
+		fill: 'forwards',
+	});
+
+	const removeRipple = () => ripple.remove();
+	ripple.animate({
+		opacity: [1, 0],
+	}, {
+		delay: 1000,
+		duration: 1000,
+		easing: 'ease',
+		fill: 'forwards',
+	}).finished.then(removeRipple, removeRipple);
 }
 </script>
 
@@ -310,9 +319,6 @@ function onMousedown(evt: MouseEvent): void {
 	height: 2px;
 	border-radius: 100%;
 	background: rgba(0, 0, 0, 0.1);
-	opacity: 1;
-	transform: scale(1);
-	transition: all 0.5s cubic-bezier(0,.5,0,1);
 }
 
 .content {

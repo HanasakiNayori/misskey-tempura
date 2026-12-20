@@ -42,6 +42,7 @@ export const notificationTypes = [
 	'login',
 	'createToken',
 	'llmModerationQueue',
+	'llmJobCompleted',
 ] as const;
 
 export const noteVisibilities = ['public', 'public_non_ltl', 'home', 'followers', 'specified'] as const;
@@ -92,6 +93,7 @@ export const permissions = [
 	'write:flash-likes',
 	'read:admin:abuse-user-reports',
 	'read:admin:llm-moderation',
+	'read:admin:llm-usage',
 	'write:admin:delete-account',
 	'write:admin:delete-all-files-of-a-user',
 	'write:admin:approve-account',
@@ -113,6 +115,7 @@ export const permissions = [
 	'write:admin:unset-user-avatar',
 	'write:admin:unset-user-banner',
 	'write:admin:unsuspend-user',
+	'write:admin:clear-suspicious-login-flag',
 	'write:admin:meta',
 	'write:admin:user-name',
 	'write:admin:user-note',
@@ -165,6 +168,7 @@ export const moderationLogTypes = [
 	'updateServerSettings',
 	'suspend',
 	'unsuspend',
+	'clearSuspiciousLoginFlag',
 	'updateUserName',
 	'updateUserNote',
 	'sendNotification',
@@ -233,8 +237,10 @@ export const moderationLogTypes = [
 export const rolePolicies = [
 	'gtlAvailable',
 	'ltlAvailable',
+	'canCreateNote',
 	'canPublicNote',
 	'canHomeNote',
+	'canFollow',
 	'mentionLimit',
 	'canInvite',
 	'inviteLimit',
@@ -254,6 +260,7 @@ export const rolePolicies = [
 	'alwaysMarkNsfw',
 	'canUpdateBioMedia',
 	'pinLimit',
+	'reactionsPerNoteLimit',
 	'antennaLimit',
 	'wordMuteLimit',
 	'webhookLimit',
@@ -301,6 +308,9 @@ export const queueTypes = [
 	'objectStorage',
 	'userWebhookDeliver',
 	'systemWebhookDeliver',
+	'backfill',
+	'truncateAccount',
+	'llm',
 ] as const;
 
 // See: packages/backend/src/core/ReversiService.ts@L410
@@ -354,6 +364,11 @@ export type ModerationLogPayloads = {
 		reason: string | null;
 	};
 	unsuspend: {
+		userId: string;
+		userUsername: string;
+		userHost: string | null;
+	};
+	clearSuspiciousLoginFlag: {
 		userId: string;
 		userUsername: string;
 		userHost: string | null;

@@ -126,12 +126,12 @@ export class UserSearchService {
 			.select('following.followeeId')
 			.where('following.followerId = :followerId', { followerId: me.id });
 
-		const activeFollowingUsersQuery = this.generateUserQueryBuilder(params)
+		const activeFollowingUsersQuery = this.generateUserQueryBuilder(params, false)
 			.andWhere(`user.id IN (${followingUserQuery.getQuery()})`)
 			.andWhere('user.updatedAt > :activeThreshold', { activeThreshold });
 		activeFollowingUsersQuery.setParameters(followingUserQuery.getParameters());
 
-		const inactiveFollowingUsersQuery = this.generateUserQueryBuilder(params)
+		const inactiveFollowingUsersQuery = this.generateUserQueryBuilder(params, false)
 			.andWhere(`user.id IN (${followingUserQuery.getQuery()})`)
 			.andWhere(new Brackets(qb => {
 				qb
@@ -141,17 +141,31 @@ export class UserSearchService {
 		inactiveFollowingUsersQuery.setParameters(followingUserQuery.getParameters());
 
 		// 自分自身がヒットするとしたらここ
-		const activeUserQuery = this.generateUserQueryBuilder(params)
+		const activeUserQuery = this.generateUserQueryBuilder(params, false)
 			.andWhere(`user.id NOT IN (${followingUserQuery.getQuery()})`)
 			.andWhere('user.updatedAt > :activeThreshold', { activeThreshold });
 		activeUserQuery.setParameters(followingUserQuery.getParameters());
 
-		const inactiveUserQuery = this.generateUserQueryBuilder(params)
+		const inactiveUserQuery = this.generateUserQueryBuilder(params, false)
 			.andWhere(`user.id NOT IN (${followingUserQuery.getQuery()})`)
 			.andWhere('user.updatedAt <= :activeThreshold', { activeThreshold });
 		inactiveUserQuery.setParameters(followingUserQuery.getParameters());
 
-		return [activeFollowingUsersQuery, inactiveFollowingUsersQuery, activeUserQuery, inactiveUserQuery];
+		const blockedInstanceQuery = this.userProfilesRepository.createQueryBuilder('user_profile')
+			.select('user_profile.blockedInstances')
+			.where('user_profile.userId = :instanceBlockerId', { instanceBlockerId: me.id });
+
+		const queries = [activeFollowingUsersQuery, inactiveFollowingUsersQuery, activeUserQuery, inactiveUserQuery];
+		for (const query of queries) {
+			query.andWhere(new Brackets(qb => {
+				qb
+					.where('user.host IS NULL')
+					.orWhere(`NOT ((${ blockedInstanceQuery.getQuery() })::jsonb ? user.host)`);
+			}));
+			query.setParameters(blockedInstanceQuery.getParameters());
+		}
+
+		return queries;
 	}
 
 	/**
@@ -190,7 +204,7 @@ export class UserSearchService {
 	private generateUserQueryBuilder(params: {
 		username?: string | null,
 		host?: string | null,
-	}): SelectQueryBuilder<MiUser> {
+	}, isAnonymous = true): SelectQueryBuilder<MiUser> {
 		const userQuery = this.usersRepository.createQueryBuilder('user');
 
 		if (params.username) {
@@ -208,6 +222,7 @@ export class UserSearchService {
 		}
 
 		userQuery.andWhere('user.isSuspended = FALSE');
+		if (isAnonymous) userQuery.andWhere('user.isLocked = FALSE');
 
 		return userQuery;
 	}
@@ -228,6 +243,21 @@ export class UserSearchService {
 			.select('muting.muteeId')
 			.where('muting.muterId = :muterId', { muterId: meId });
 
+		const blockedInstanceQuery = meId == null ? null : this.userProfilesRepository.createQueryBuilder('user_profile')
+			.select('user_profile.blockedInstances')
+			.where('user_profile.userId = :instanceBlockerId', { instanceBlockerId: meId });
+
+		const applyBlockedInstanceFilter = (query: SelectQueryBuilder<MiUser>) => {
+			if (blockedInstanceQuery == null) return;
+
+			query.andWhere(new Brackets(qb => {
+				qb
+					.where('user.host IS NULL')
+					.orWhere(`NOT ((${ blockedInstanceQuery.getQuery() })::jsonb ? user.host)`);
+			}));
+			query.setParameters(blockedInstanceQuery.getParameters());
+		};
+
 		const nameQuery = this.usersRepository.createQueryBuilder('user')
 			.where(new Brackets(qb => {
 				qb.where('user.name ILIKE :query', { query: '%' + sqlLikeEscape(query) + '%' });
@@ -244,11 +274,17 @@ export class UserSearchService {
 					.orWhere('user.updatedAt > :activeThreshold', { activeThreshold: activeThreshold });
 			}))
 			.andWhere('user.isSuspended = FALSE');
+		// ロック済みユーザーの除外は匿名検索のみ (ログイン済みは検索可能)。
+		// searchByUsernameAndHost と同じ挙動に揃える。
+		if (meId == null) {
+			nameQuery.andWhere('user.isLocked = FALSE');
+		}
 
 		if (mutingQuery) {
 			nameQuery.andWhere(`user.id NOT IN (${mutingQuery.getQuery()})`);
 			nameQuery.setParameters(mutingQuery.getParameters());
 		}
+		applyBlockedInstanceFilter(nameQuery);
 
 		if (options.origin === 'local') {
 			nameQuery.andWhere('user.host IS NULL');
@@ -287,6 +323,11 @@ export class UserSearchService {
 				}))
 				.andWhere('user.isSuspended = FALSE')
 				.setParameters(profQuery.getParameters());
+			applyBlockedInstanceFilter(userQuery);
+			// プロフィール検索側も同じく、ロック済み除外は匿名検索のみ
+			if (meId == null) {
+				userQuery.andWhere('user.isLocked = FALSE');
+			}
 
 			users = users.concat(await userQuery
 				.orderBy('user.updatedAt', 'DESC', 'NULLS LAST')

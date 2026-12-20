@@ -15,6 +15,7 @@ import { InboxProcessorService } from './processors/InboxProcessorService.js';
 import { UserWebhookDeliverProcessorService } from './processors/UserWebhookDeliverProcessorService.js';
 import { SystemWebhookDeliverProcessorService } from './processors/SystemWebhookDeliverProcessorService.js';
 import { CheckExpiredMutingsProcessorService } from './processors/CheckExpiredMutingsProcessorService.js';
+import { ArchiveAnnouncementProcessorService } from './processors/ArchiveAnnouncementProcessorService.js';
 import { BakeBufferedReactionsProcessorService } from './processors/BakeBufferedReactionsProcessorService.js';
 import { CleanChartsProcessorService } from './processors/CleanChartsProcessorService.js';
 import { CleanProcessorService } from './processors/CleanProcessorService.js';
@@ -23,6 +24,7 @@ import { CleanRemoteNotesProcessorService } from './processors/CleanRemoteNotesP
 import { CleanRemoteFilesProcessorService } from './processors/CleanRemoteFilesProcessorService.js';
 import { DeleteAccountProcessorService } from './processors/DeleteAccountProcessorService.js';
 import { TruncateAccountProcessorService } from './processors/TruncateAccountProcessorService.js';
+import { MakePrivateManyProcessorService } from './processors/MakePrivateManyProcessorService.js';
 import { DeleteDriveFilesProcessorService } from './processors/DeleteDriveFilesProcessorService.js';
 import { DeleteFileProcessorService } from './processors/DeleteFileProcessorService.js';
 import { ExportBlockingProcessorService } from './processors/ExportBlockingProcessorService.js';
@@ -48,6 +50,12 @@ import { CleanExpiredRemoteFilesProcessorService } from './processors/CleanExpir
 import { ReDownloadRemoteFileProcessorService } from './processors/ReDownloadRemoteFileProcessorService.js';
 import { ScheduledNoteDeleteProcessorService } from './processors/ScheduledNoteDeleteProcessorService.js';
 import { CleanExpiredMultipartUploadsProcessorService } from './processors/CleanExpiredMultipartUploadsProcessorService.js';
+import { CleanFollowHistoryProcessorService } from './processors/CleanFollowHistoryProcessorService.js';
+import { UpdateIpIntelligenceProcessorService } from './processors/UpdateIpIntelligenceProcessorService.js';
+import { BackfillRemoteRegisteredAtProcessorService } from './processors/BackfillRemoteRegisteredAtProcessorService.js';
+import { LlmJobProcessorService } from './processors/LlmJobProcessorService.js';
+import { BackfillRemoteAvatarDecorationMetadataProcessorService } from './processors/BackfillRemoteAvatarDecorationMetadataProcessorService.js';
+import { CheckTempuraReleaseProcessorService } from './processors/CheckTempuraReleaseProcessorService.js';
 
 @Module({
 	imports: [
@@ -60,6 +68,7 @@ import { CleanExpiredMultipartUploadsProcessorService } from './processors/Clean
 		ResyncChartsProcessorService,
 		CleanChartsProcessorService,
 		CheckExpiredMutingsProcessorService,
+		ArchiveAnnouncementProcessorService,
 		BakeBufferedReactionsProcessorService,
 		CleanProcessorService,
 		DeleteDriveFilesProcessorService,
@@ -80,6 +89,7 @@ import { CleanExpiredMultipartUploadsProcessorService } from './processors/Clean
 		ImportAntennasProcessorService,
 		DeleteAccountProcessorService,
 		TruncateAccountProcessorService,
+		MakePrivateManyProcessorService,
 		DeleteFileProcessorService,
 		CleanRemoteFilesProcessorService,
 		RelationshipProcessorService,
@@ -98,6 +108,12 @@ import { CleanExpiredMultipartUploadsProcessorService } from './processors/Clean
 		ReDownloadRemoteFileProcessorService,
 		ScheduledNoteDeleteProcessorService,
 		CleanExpiredMultipartUploadsProcessorService,
+		UpdateIpIntelligenceProcessorService,
+		CleanFollowHistoryProcessorService,
+		BackfillRemoteRegisteredAtProcessorService,
+		LlmJobProcessorService,
+		BackfillRemoteAvatarDecorationMetadataProcessorService,
+		CheckTempuraReleaseProcessorService,
 	],
 	exports: [
 		QueueProcessorService,

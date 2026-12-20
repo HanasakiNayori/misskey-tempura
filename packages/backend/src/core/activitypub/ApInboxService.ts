@@ -9,7 +9,7 @@ import * as Redis from 'ioredis';
 import { DI } from '@/di-symbols.js';
 import type { Config } from '@/config.js';
 import { UserFollowingService } from '@/core/UserFollowingService.js';
-import { ReactionService } from '@/core/ReactionService.js';
+import { ReactionService, decodeCustomEmojiRegexp } from '@/core/ReactionService.js';
 import { RelayService } from '@/core/RelayService.js';
 import { NotePiningService } from '@/core/NotePiningService.js';
 import { UserBlockingService } from '@/core/UserBlockingService.js';
@@ -27,8 +27,11 @@ import { QueueService } from '@/core/QueueService.js';
 import type { UsersRepository, NotesRepository, FollowingsRepository, AbuseUserReportsRepository, FollowRequestsRepository, MiMeta } from '@/models/_.js';
 import { bindThis } from '@/decorators.js';
 import type { MiRemoteUser } from '@/models/User.js';
+import type { MiRelay } from '@/models/Relay.js';
+import type { MiNote } from '@/models/Note.js';
 import { GlobalEventService } from '@/core/GlobalEventService.js';
 import { AbuseReportService } from '@/core/AbuseReportService.js';
+import { FanoutTimelineService } from '@/core/FanoutTimelineService.js';
 import { IdentifiableError } from '@/misc/identifiable-error.js';
 import { getApHrefNullable, getApId, getApIds, getApType, isAccept, isActor, isAdd, isAnnounce, isBlock, isCollection, isCollectionOrOrderedCollection, isCreate, isDelete, isFlag, isFollow, isLike, isMove, isPost, isReject, isRemove, isTombstone, isUndo, isUpdate, validActor, validPost } from './type.js';
 import { ApNoteService } from './models/ApNoteService.js';
@@ -44,6 +47,8 @@ import type { IAccept, IAdd, IAnnounce, IBlock, ICreate, IDelete, IFlag, IFollow
 @Injectable()
 export class ApInboxService {
 	private logger: Logger;
+	/** 古いリモートユーザー情報の再取得を実行中のURI。同じユーザーの再取得を同時に1回にまとめる */
+	private readonly staleActorRefreshes = new Set<string>();
 
 	constructor(
 		@Inject(DI.config)
@@ -85,6 +90,7 @@ export class ApInboxService {
 		private apQuestionService: ApQuestionService,
 		private queueService: QueueService,
 		private globalEventService: GlobalEventService,
+		private fanoutTimelineService: FanoutTimelineService,
 	) {
 		this.logger = this.apLoggerService.logger;
 	}
@@ -128,13 +134,20 @@ export class ApInboxService {
 		}
 
 		// ついでにリモートユーザーの情報が古かったら更新しておく
-		if (actor.uri) {
-			if (actor.lastFetchedAt == null || Date.now() - actor.lastFetchedAt.getTime() > 1000 * 60 * 60 * 24) {
-				setImmediate(() => {
+		const actorUri = actor.uri;
+		if (actorUri && !this.staleActorRefreshes.has(actorUri)
+			&& (actor.lastFetchedAt == null || Date.now() - actor.lastFetchedAt.getTime() > 1000 * 60 * 60 * 24)) {
+			this.staleActorRefreshes.add(actorUri);
+			setImmediate(async () => {
+				try {
 					// 同一ユーザーの情報を再度処理するので、使用済みのresolverを再利用してはいけない
-					this.apPersonService.updatePerson(actor.uri);
-				});
-			}
+					await this.apPersonService.updatePerson(actorUri);
+				} catch (err) {
+					this.logger.error(err instanceof Error || typeof err === 'string' ? err : new Error('Stale actor refresh failed', { cause: err }));
+				} finally {
+					this.staleActorRefreshes.delete(actorUri);
+				}
+			});
 		}
 		return result;
 	}
@@ -193,6 +206,22 @@ export class ApInboxService {
 		return 'ok';
 	}
 
+	private extractReaction(activity: ILike): string | undefined {
+		let reaction = activity._misskey_reaction ?? activity.content ?? activity.name;
+
+		// tempuraはcontentにホスト付き、_misskey_reactionに本家互換のホストなしを入れる。
+		// 同名カスタム絵文字のペアのときだけホスト付きを採用する。
+		if (activity._misskey_reaction != null && activity.content != null) {
+			const misskeyCustom = activity._misskey_reaction.match(decodeCustomEmojiRegexp);
+			const contentCustom = activity.content.match(decodeCustomEmojiRegexp);
+			if (misskeyCustom?.[1] === contentCustom?.[1] && misskeyCustom?.[2] == null && contentCustom?.[2] != null) {
+				reaction = activity.content;
+			}
+		}
+
+		return reaction ?? undefined;
+	}
+
 	@bindThis
 	private async like(actor: MiRemoteUser, activity: ILike): Promise<string> {
 		const targetUri = getApId(activity.object);
@@ -203,11 +232,13 @@ export class ApInboxService {
 		await this.apNoteService.extractEmojis(activity.tag ?? [], actor.host).catch(() => null);
 
 		try {
-			await this.reactionService.create(actor, note, activity._misskey_reaction ?? activity.content ?? activity.name);
+			await this.reactionService.create(actor, note, this.extractReaction(activity));
 			return 'ok';
 		} catch (err) {
 			if (err instanceof IdentifiableError && err.id === '51c42bb4-931a-456b-bff7-e5a8a70dd298') {
 				return 'skip: already reacted';
+			} else if (err instanceof IdentifiableError && err.id === '861849e9-da09-4f9c-8d78-1ca4a979fba8') {
+				return 'skip: too many reactions';
 			} else {
 				throw err;
 			}
@@ -250,7 +281,7 @@ export class ApInboxService {
 		// relay
 		const match = activity.id?.match(/follow-relay\/(\w+)/);
 		if (match) {
-			return await this.relayService.relayAccepted(match[1]);
+			return await this.relayService.relayAccepted(match[1], actor);
 		}
 
 		await this.userFollowingService.acceptFollowRequest(actor, follower);
@@ -307,7 +338,8 @@ export class ApInboxService {
 		}
 
 		// リレーからのAnnounceかチェック
-		const fromRelay = await this.relayService.isRelayActor(actor);
+		const relay = await this.relayService.getRelayActor(actor);
+		const fromRelay = relay != null;
 		const uri = getApId(fromRelay ? target : activity);
 
 		// アナウンス先が許可されているかチェック
@@ -320,6 +352,7 @@ export class ApInboxService {
 			// 既に同じURIを持つものが登録されていないかチェック
 			const exist = await this.apNoteService.fetchNote(uri);
 			if (exist) {
+				if (relay != null) await this.processRelayDeliveredNote(relay, exist);
 				return;
 			}
 
@@ -340,11 +373,14 @@ export class ApInboxService {
 			}
 
 			// リレーからのAnnounceはリノートを作成せず、ノートを直接公開する
-			if (fromRelay) {
+			if (relay != null) {
 				this.logger.info(`Publishing relay-delivered note: ${uri}`);
-				const noteObj = await this.noteEntityService.pack(renote, null, { skipHide: true, withReactionAndUserPairCache: true });
-				this.globalEventService.publishNotesStream(noteObj);
+				await this.processRelayDeliveredNote(relay, renote, true);
 				return;
+			}
+
+			if (renote.userHost === null && renote.localOnly) {
+				return 'skip: invalid actor for this activity';
 			}
 
 			if (!await this.noteEntityService.isVisibleForMe(renote, actor.id)) {
@@ -367,6 +403,29 @@ export class ApInboxService {
 				visibleUsers: activityAudience.visibleUsers,
 				uri,
 			});
+		} finally {
+			unlock();
+		}
+	}
+
+	@bindThis
+	private async processRelayDeliveredNote(relay: MiRelay, note: MiNote, publishToNotesStream = false): Promise<void> {
+		const storedNote = await this.notesRepository.findOne({
+			where: { id: note.id },
+			relations: { user: true, channel: true },
+		}) ?? note;
+
+		const relayTimeline = `relayTimeline:${relay.id}` as const;
+		const unlock = await acquireApObjectLock(this.redisClient, `relay-delivered:${relay.id}:${storedNote.id}`);
+		try {
+			if (await this.fanoutTimelineService.exists(relayTimeline, storedNote.id)) return;
+
+			const noteObj = await this.noteEntityService.pack(storedNote, null, { skipHide: true, withReactionAndUserPairCache: true, preserveDeliveryTargetRestriction: true });
+			const pushed = await this.fanoutTimelineService.pushRelayImmediate(relayTimeline, storedNote.id, 200);
+			if (publishToNotesStream) this.globalEventService.publishNotesStream(noteObj);
+			if (!pushed) return;
+
+			this.globalEventService.publishRelayTimelineStream(relay.id, 'note', noteObj);
 		} finally {
 			unlock();
 		}
@@ -615,7 +674,7 @@ export class ApInboxService {
 		// relay
 		const match = activity.id?.match(/follow-relay\/(\w+)/);
 		if (match) {
-			return await this.relayService.relayRejected(match[1]);
+			return await this.relayService.relayRejected(match[1], actor);
 		}
 
 		await this.userFollowingService.remoteReject(actor, follower);
@@ -768,7 +827,7 @@ export class ApInboxService {
 		const note = await this.apNoteService.fetchNote(targetUri);
 		if (!note) return `skip: target note not found ${targetUri}`;
 
-		await this.reactionService.delete(actor, note).catch(e => {
+		await this.reactionService.delete(actor, note, this.extractReaction(activity)).catch(e => {
 			if (e.id === '60527ec9-b4cb-4a88-a6bd-32d3ad26817d') return;
 			throw e;
 		});

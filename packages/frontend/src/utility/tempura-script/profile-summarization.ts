@@ -3,14 +3,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { defineAsyncComponent, ref } from 'vue';
 import * as os from '@/os.js';
-import { generateGeminiSummary, extractCandidateText } from '@/utility/tempura-script/llm.js';
+import { generateLLMResponse } from '@/utility/tempura-script/llm.js';
+import { extractLLMText } from '@/utility/tempura-script/llm-response.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
-import { store } from '@/store.js';
-import { prefer } from '@/preferences.js';
+import { getLLMProfilePrompt, getLLMSystemPrompt } from '@/utility/tempura-script/llm/preferences.js';
 import { displayLlmError } from '@/utils/errorHandler.js';
 import { i18n } from '@/i18n.js';
+import { resolveCurrentInputCharBudget } from '@/utility/tempura-script/llm/model-cache.js';
+import { buildProfileSummaryUserContent } from '@/utility/tempura-script/profile-summary-input.js';
 
 /**
  * ノートの基本構造を定義するインターフェース
@@ -45,13 +46,6 @@ const MAX_API_NOTES_PER_REQUEST = 100;
  * @param includeFollowers followersのノートを含めるかどうか（デフォルト: false）
  */
 export async function summarizeUserProfile(userId: string, notesLimit?: number, includeFollowers = false): Promise<void> {
-	const waitingFlag = ref(true);
-	const waitingPopup = os.popup(defineAsyncComponent(() => import('@/components/MkWaitingDialog.vue')), {
-		success: false,
-		showing: waitingFlag,
-	}, {
-		closed: () => { /* ... */ },
-	});
 	try {
 		// プロフィール情報を取得 (name, location, description)
 		const profile = await misskeyApi('users/show', { userId });
@@ -127,26 +121,27 @@ export async function summarizeUserProfile(userId: string, notesLimit?: number, 
 			.map((note: NoteItem) => note.text)
 			.filter((text): text is string => text !== null);
 
-		// Gemini API 呼び出しをシステム命令形式に更新
+		// LLM API 呼び出しをシステム命令形式に更新
 		const systemInstruction = [
-			prefer.s.geminiPromptProfile ?? '',
-			prefer.s.geminiSystemPrompt ?? '',
+			getLLMProfilePrompt() ?? '',
+			getLLMSystemPrompt() ?? '',
 		].join('\n');
 
-		const userContent =
-			'プロフィール情報:\n' +
-			`名前: ${name}\n` +
-			`場所: ${location}\n` +
-			`自己紹介: ${description}\n\n` +
-			'投稿:\n' + notesTexts.join('\n');
+		const inputCharBudget = await resolveCurrentInputCharBudget();
+		const { userContent } = buildProfileSummaryUserContent({
+			name: name ?? null,
+			location: location ?? null,
+			description: description ?? null,
+		}, notesTexts, inputCharBudget);
 
-		const summaryResult = await generateGeminiSummary({
+		const summaryResult = await generateLLMResponse({
+			usagePurpose: 'profile-summary',
 			userContent,
 			systemInstruction,
 		});
 		let summarizedText: string;
 		try {
-			summarizedText = extractCandidateText(summaryResult);
+			summarizedText = extractLLMText(summaryResult);
 		} catch (error: unknown) {
 			displayLlmError(error as Error, i18n.ts._llm._error.responseFormat);
 		}
@@ -154,8 +149,5 @@ export async function summarizeUserProfile(userId: string, notesLimit?: number, 
 	} catch (error: unknown) {
 		// catch節内も統一してハンドリング（この呼び出しによりalertとthrowが行われる）
 		displayLlmError(error as Error, i18n.ts._llm._error.profileSummarization);
-	} finally {
-		waitingFlag.value = false;
-		waitingPopup.dispose();
 	}
 }

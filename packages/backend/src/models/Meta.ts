@@ -3,20 +3,28 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Entity, Column, PrimaryColumn, ManyToOne } from 'typeorm';
+import { Entity, Column, PrimaryColumn, ManyToOne, Check } from 'typeorm';
+import type { SignupIpAction, SignupIpCountryMode, SignupIpDataFailureMode, SignupIpInviteBypassMode, SignupIpInviteBypassTarget } from '@/misc/signup-ip-policy.js';
+import type { EmailValidationAction } from '@/misc/email-validation-policy.js';
+import { anonymousAccessSettingsRegistry, type AnonymousAccessFlagKey } from '@/misc/anonymous-access-settings.js';
 import { id } from './util/id.js';
 import { MiUser } from './User.js';
 
-export interface ContactFormCategory {
-	key: string; // カテゴリキー (例: 'bug_report', 'feature_request')
-	text: string; // 表示テキスト (例: 'バグ報告', 'Bug Report')
-	enabled: boolean; // 有効/無効フラグ
-	order: number; // 表示順序
-	isDefault: boolean; // デフォルトカテゴリフラグ
-}
+const anonymousAccessFlagColumn = (): PropertyDecorator => Column('boolean', {
+	default: anonymousAccessSettingsRegistry.defaultValue,
+});
+
+export type RecommendedClientPreference = {
+	key: string;
+	value: string | number | boolean | null;
+};
 
 @Entity('meta')
-export class MiMeta {
+@Check(
+	'chk_signup_ip_country_allowlist_not_empty',
+	`((NOT "enableSignupIpRestriction") OR (("signupIpCountryMode")::text <> 'allowlist'::text) OR (cardinality("signupIpCountries") > 0))`,
+)
+export class MiMeta implements Record<AnonymousAccessFlagKey, boolean> {
 	@PrimaryColumn({
 		type: 'varchar',
 		length: 32,
@@ -140,12 +148,6 @@ export class MiMeta {
 	})
 	public backgroundImageUrl: string | null;
 
-	@Column('jsonb', {
-		default: [],
-		nullable: true,
-	})
-	public backgroundImageUrls: { url: string }[];
-
 	@Column('varchar', {
 		length: 1024,
 		nullable: true,
@@ -157,17 +159,6 @@ export class MiMeta {
 		nullable: true,
 	})
 	public iconUrl: string | null;
-
-	@Column('boolean', {
-		default: false,
-	})
-	public enableLongIconUrl: boolean;
-
-	@Column('varchar', {
-		length: 1024,
-		nullable: true,
-	})
-	public longIconUrl: string | null;
 
 	@Column('varchar', {
 		length: 1024,
@@ -199,12 +190,6 @@ export class MiMeta {
 	})
 	public infoImageUrl: string | null;
 
-	@Column('varchar', {
-		length: 1024,
-		nullable: true,
-	})
-	public youBlockedImageUrl: string | null;
-
 	@Column('boolean', {
 		default: false,
 	})
@@ -219,11 +204,6 @@ export class MiMeta {
 		default: false,
 	})
 	public emailRequiredForSignup: boolean;
-
-	@Column('boolean', {
-		default: false,
-	})
-	public approvalRequiredForSignup: boolean;
 
 	@Column('boolean', {
 		default: false,
@@ -302,6 +282,29 @@ export class MiMeta {
 	@Column('boolean', {
 		default: false,
 	})
+	public enableCap: boolean;
+
+	@Column('varchar', {
+		length: 1024,
+		nullable: true,
+	})
+	public capSiteKey: string | null;
+
+	@Column('varchar', {
+		length: 1024,
+		nullable: true,
+	})
+	public capSecretKey: string | null;
+
+	@Column('varchar', {
+		length: 1024,
+		nullable: true,
+	})
+	public capInstanceUrl: string | null;
+
+	@Column('boolean', {
+		default: false,
+	})
 	public enableTestcaptcha: boolean;
 
 	// chaptcha系を追加した際にはnodeinfoのレスポンスに追加するのを忘れないようにすること
@@ -347,41 +350,6 @@ export class MiMeta {
 		default: 4,
 	})
 	public sensitiveMediaDetectionMaxImagesPerRequest: number;
-
-	@Column('boolean', {
-		default: false,
-	})
-	public openLlmModerationEnabled: boolean;
-
-	@Column('varchar', {
-		length: 1024,
-		nullable: true,
-	})
-	public openLlmModerationApiKey: string | null;
-
-	@Column('boolean', {
-		default: false,
-	})
-	public openLlmModerationIncludeRemote: boolean;
-
-	@Column('varchar', {
-		length: 64,
-		array: true,
-		default: ['public', 'public_non_ltl', 'home', 'followers', 'specified'],
-	})
-	public openLlmModerationVisibilities: string[];
-
-	@Column('varchar', {
-		length: 1024,
-		nullable: true,
-	})
-	public openLlmModerationApiUrl: string | null;
-
-	@Column('varchar', {
-		length: 256,
-		nullable: true,
-	})
-	public openLlmModerationModel: string | null;
 
 	@Column('boolean', {
 		default: false,
@@ -521,12 +489,6 @@ export class MiMeta {
 		length: 1024,
 		nullable: true,
 	})
-	public objectStoragePrefixForRemote: string | null;
-
-	@Column('varchar', {
-		length: 1024,
-		nullable: true,
-	})
 	public objectStorageBaseUrl: string | null;
 
 	@Column('varchar', {
@@ -578,11 +540,6 @@ export class MiMeta {
 	})
 	public objectStorageS3ForcePathStyle: boolean;
 
-	@Column('integer', {
-		nullable: true,
-	})
-	public objectStorageCacheDays: number | null;
-
 	@Column('boolean', {
 		default: false,
 	})
@@ -621,6 +578,58 @@ export class MiMeta {
 	})
 	public truemailAuthKey: string | null;
 
+	@Column('varchar', {
+		length: 16,
+		default: 'allow',
+	})
+	public emailValidationPrivacyRelayAction: EmailValidationAction;
+
+	@Column('varchar', {
+		length: 16,
+		default: 'logOnly',
+	})
+	public emailValidationRoleAccountAction: EmailValidationAction;
+
+	@Column('varchar', {
+		length: 16,
+		default: 'requireApproval',
+	})
+	public emailValidationDnsFailureAction: EmailValidationAction;
+
+	@Column('varchar', {
+		length: 16,
+		default: 'requireApproval',
+	})
+	public emailValidationSmtpCatchAllAction: EmailValidationAction;
+
+	@Column('varchar', {
+		length: 16,
+		default: 'allow',
+	})
+	public emailValidationSmtpInconclusiveAction: EmailValidationAction;
+
+	@Column('boolean', {
+		default: false,
+	})
+	public emailValidationAllowImplicitMx: boolean;
+
+	@Column('boolean', {
+		default: false,
+	})
+	public emailValidationRequireSpfOrDmarc: boolean;
+
+	@Column('boolean', {
+		default: false,
+	})
+	public emailValidationEnableSmtpProbe: boolean;
+
+	@Column('varchar', {
+		length: 253,
+		array: true,
+		default: '{}',
+	})
+	public emailValidationAllowlistDomains: string[];
+
 	@Column('boolean', {
 		default: true,
 	})
@@ -640,6 +649,12 @@ export class MiMeta {
 		default: false,
 	})
 	public enableServerMachineStats: boolean;
+
+	@Column('boolean', {
+		default: false,
+		comment: 'Whether to persist notifications to the database in addition to Redis streams.',
+	})
+	public persistNotificationsToDb: boolean;
 
 	@Column('boolean', {
 		default: true,
@@ -670,11 +685,6 @@ export class MiMeta {
 		default: '{}',
 	})
 	public bannedEmailDomains: string[];
-
-	@Column('boolean', {
-		default: false,
-	})
-	public emailWhitelist: boolean;
 
 	@Column('varchar', {
 		length: 1024, array: true, default: ['admin', 'administrator', 'root', 'system', 'maintainer', 'host', 'mod', 'moderator', 'owner', 'superuser', 'staff', 'auth', 'i', 'me', 'everyone', 'all', 'mention', 'mentions', 'example', 'user', 'users', 'account', 'accounts', 'official', 'help', 'helps', 'support', 'supports', 'info', 'information', 'informations', 'announce', 'announces', 'announcement', 'announcements', 'notice', 'notification', 'notifications', 'dev', 'developer', 'developers', 'tech', 'misskey'],
@@ -843,12 +853,331 @@ export class MiMeta {
 		showActivitiesForVisitor: boolean;
 	};
 
+	@Column('jsonb', {
+		default: [],
+	})
+	public recommendedClientPreferences: RecommendedClientPreference[];
+
+	// Contact Form Settings
+
+	// tempura: フォーク独自の設定
+	@Column('jsonb', {
+		default: [],
+		nullable: true,
+	})
+	public backgroundImageUrls: { url: string }[];
+
+	@Column('boolean', {
+		default: false,
+	})
+	public enableLongIconUrl: boolean;
+
+	@Column('varchar', {
+		length: 1024,
+		nullable: true,
+	})
+	public longIconUrl: string | null;
+
+	@Column('varchar', {
+		length: 1024,
+		nullable: true,
+	})
+	public youBlockedImageUrl: string | null;
+
+	@Column('boolean', {
+		default: false,
+	})
+	public approvalRequiredForSignup: boolean;
+
+	@Column('boolean', {
+		default: false,
+	})
+	public defaultRequireSigninToViewContents: boolean;
+
+	@Column('boolean', {
+		default: false,
+	})
+	public openLlmModerationEnabled: boolean;
+
+	@Column('varchar', {
+		length: 1024,
+		nullable: true,
+	})
+	public openLlmModerationApiKey: string | null;
+
+	@Column('boolean', {
+		default: false,
+	})
+	public openLlmModerationIncludeRemote: boolean;
+
+	@Column('varchar', {
+		length: 64,
+		array: true,
+		default: ['public', 'public_non_ltl', 'home', 'followers', 'specified'],
+	})
+	public openLlmModerationVisibilities: string[];
+
+	@Column('varchar', {
+		length: 1024,
+		nullable: true,
+	})
+	public openLlmModerationApiUrl: string | null;
+
+	@Column('varchar', {
+		length: 256,
+		nullable: true,
+	})
+	public openLlmModerationModel: string | null;
+
+	@Column('varchar', {
+		length: 1024,
+		nullable: true,
+	})
+	public objectStoragePrefixForRemote: string | null;
+
+	@Column('integer', {
+		nullable: true,
+	})
+	public objectStorageCacheDays: number | null;
+
+	@Column('boolean', {
+		default: false,
+	})
+	public enableLoginRiskDetection: boolean;
+
+	@Column('integer', {
+		default: 30,
+	})
+	public loginRiskNotifyThreshold: number;
+
+	@Column('integer', {
+		default: 60,
+	})
+	public loginRiskStepUpThreshold: number;
+
+	@Column('boolean', {
+		default: false,
+	})
+	public loginRiskFlagUnverifiedUsers: boolean;
+
+	/**
+	 * 不審なログインの記録(点数・判定理由)を本人にも見せるか。false なら管理側だけ
+	 */
+	@Column('boolean', {
+		default: false,
+	})
+	public loginRiskShowDetailsToUser: boolean;
+
+	/**
+	 * 不審ログイン検知で、端末トークンと IP プレフィックスをハッシュにするときの鍵。
+	 * 最初に使うときに乱数で作る。API では返さない
+	 */
+	@Column('varchar', {
+		length: 128,
+		nullable: true,
+	})
+	public loginRiskSecret: string | null;
+
+	@Column('boolean', {
+		default: false,
+	})
+	public enableSignupIpRestriction: boolean;
+
+	@Column('varchar', {
+		length: 16,
+		default: 'disabled',
+	})
+	public signupIpCountryMode: SignupIpCountryMode;
+
+	@Column('varchar', {
+		length: 2,
+		array: true,
+		default: '{}',
+	})
+	public signupIpCountries: string[];
+
+	@Column('varchar', {
+		length: 16,
+		default: 'block',
+	})
+	public signupIpCountryAction: SignupIpAction;
+
+	@Column('varchar', {
+		length: 16,
+		default: 'requireApproval',
+	})
+	public signupIpUnknownCountryAction: SignupIpAction;
+
+	@Column('varchar', {
+		length: 16,
+		default: 'logOnly',
+	})
+	public signupIpUntrustedIpAction: SignupIpAction;
+
+	@Column('varchar', {
+		length: 16,
+		default: 'open',
+	})
+	public signupIpDataFailureMode: SignupIpDataFailureMode;
+
+	@Column('varchar', {
+		length: 16,
+		default: 'block',
+	})
+	public signupIpTorAction: SignupIpAction;
+
+	@Column('varchar', {
+		length: 16,
+		default: 'block',
+	})
+	public signupIpSpamhausDropAction: SignupIpAction;
+
+	@Column('varchar', {
+		length: 16,
+		default: 'requireApproval',
+	})
+	public signupIpVpnAction: SignupIpAction;
+
+	@Column('varchar', {
+		length: 16,
+		default: 'requireApproval',
+	})
+	public signupIpDatacenterAction: SignupIpAction;
+
+	@Column('varchar', {
+		length: 16,
+		default: 'allow',
+	})
+	public signupIpIcloudRelayAction: SignupIpAction;
+
+	@Column('varchar', {
+		length: 32,
+		default: 'bypassGeoAndVpn',
+	})
+	public signupIpInviteBypassMode: SignupIpInviteBypassMode;
+
+	@Column('varchar', {
+		length: 32,
+		array: true,
+		default: '{ticket}',
+	})
+	public signupIpInviteBypassTargets: SignupIpInviteBypassTarget[];
+
+	@Column('varchar', {
+		length: 64,
+		array: true,
+		default: '{}',
+	})
+	public signupIpAllowlistCidrs: string[];
+
+	@Column('bigint', {
+		array: true,
+		default: '{}',
+		transformer: {
+			to: (value: number[]) => value,
+			from: (value: Array<string | number>) => value.map(v => Number(v)),
+		},
+	})
+	public signupIpAllowlistAsns: number[];
+
+	@Column('integer', {
+		default: 30,
+	})
+	public signupIpLogRetentionDays: number;
+
+	@Column('boolean', {
+		default: false,
+	})
+	public emailWhitelist: boolean;
+
+	/**
+	 * 署名の無い ActivityPub の取得リクエストを拒否するか (アカウントと公開鍵の取得は除く)
+	 */
+	@Column('boolean', {
+		default: false,
+	})
+	public requireSignedApFetch: boolean;
+
+	/**
+	 * まだやり取りしたことのない(インスタンス登録されていない)ホストからの署名でも、
+	 * 署名者のアカウントを取得して検証するか。
+	 * 無効の場合、未登録ホストの署名者は匿名アクセスとして扱う (fail-closed)。
+	 */
+	@Column('boolean', {
+		default: false,
+	})
+	public allowUnregisteredApSignerVerification: boolean;
+
+	/**
+	 * プロキシアカウントがリモートユーザーを新たにフォローする条件。
+	 * always: 常にフォローする (本家と同じ動作)
+	 * skipIfFollowed: ローカルのフォロワーがいない場合のみフォローする
+	 * disabled: 新たにはフォローしない (既存のフォローは解除されない)
+	 */
+	@Column('varchar', {
+		length: 32,
+		default: 'skipIfFollowed',
+	})
+	public proxyAccountFollowMode: 'always' | 'skipIfFollowed' | 'disabled';
+
+	@anonymousAccessFlagColumn()
+	public allowAnonymousStats: boolean;
+	@anonymousAccessFlagColumn()
+	public allowAnonymousFederationUsers: boolean;
+	@anonymousAccessFlagColumn()
+	public allowAnonymousReplies: boolean;
+	@anonymousAccessFlagColumn()
+	public allowAnonymousFederationInstances: boolean;
+
+	@anonymousAccessFlagColumn()
+	public allowAnonymousOnlineUsersCount: boolean;
+	@anonymousAccessFlagColumn()
+	public allowAnonymousFederationStats: boolean;
+	@anonymousAccessFlagColumn()
+	public allowAnonymousRenotes: boolean;
+
+	@anonymousAccessFlagColumn()
+	public allowAnonymousChartActiveUsers: boolean;
+
+	@anonymousAccessFlagColumn()
+	public allowAnonymousChartApRequest: boolean;
+
+	@anonymousAccessFlagColumn()
+	public allowAnonymousChartDrive: boolean;
+
+	@anonymousAccessFlagColumn()
+	public allowAnonymousChartFederation: boolean;
+
+	@anonymousAccessFlagColumn()
+	public allowAnonymousChartInstance: boolean;
+
+	@anonymousAccessFlagColumn()
+	public allowAnonymousChartNotes: boolean;
+
+	@anonymousAccessFlagColumn()
+	public allowAnonymousChartUsers: boolean;
+	@anonymousAccessFlagColumn()
+	public allowAnonymousShowInstance: boolean;
+	@anonymousAccessFlagColumn()
+	public allowAnonymousQuotes: boolean;
+	@anonymousAccessFlagColumn()
+	public allowAnonymousFeatured: boolean;
+	@anonymousAccessFlagColumn()
+	public allowAnonymousLocalTimeline: boolean;
+	@anonymousAccessFlagColumn()
+	public allowAnonymousReactions: boolean;
+
 	@Column('varchar', {
 		length: 1024,
 		array: true,
 		default: '{}',
 	})
 	public customSplashText: string[];
+
+	@Column('text', {
+		nullable: true,
+	})
+	public offlinePageConfig: string | null;
 
 	@Column('boolean', {
 		default: true,
@@ -977,6 +1306,38 @@ export class MiMeta {
 	})
 	public secondsPerSignup: number;
 
+	/**
+	 * 固定招待コード。任意の文字列で、発行・消費される通常の招待コード
+	 * (registration_tickets) とは異なり回数無制限で使い放題。
+	 * NULL のときは無効。比較は厳密一致。
+	 */
+	@Column('varchar', {
+		length: 128,
+		nullable: true,
+	})
+	public fixedInviteCode: string | null;
+
+	/**
+	 * 固定招待コードで登録したユーザーに自動付与するロールのID一覧。
+	 */
+	@Column('varchar', {
+		length: 128,
+		array: true,
+		default: '{}',
+	})
+	public fixedInviteCodeRoleIds: string[];
+
+	/**
+	 * 登録用の合言葉。利用規約等を読んだかどうかを確認する用途の
+	 * 固定パスフレーズ。NULL のときは無効。
+	 * 比較は normalizeSignupPassphrase() による正規化付き。
+	 */
+	@Column('varchar', {
+		length: 256,
+		nullable: true,
+	})
+	public signupPassphrase: string | null;
+
 	@Column('boolean', {
 		default: false,
 	})
@@ -995,7 +1356,7 @@ export class MiMeta {
 	@Column('varchar', {
 		length: 1024,
 		array: true,
-		default: '{ "👍", "❤", "😆", "🎉", "🍮" }',
+		default: '{👍,❤,😆,🎉,🍮}',
 	})
 	public entranceSelectEmojis: string[];
 
@@ -1052,20 +1413,72 @@ export class MiMeta {
 	@Column('boolean', {
 		default: false,
 	})
-	public serverGeminiEnabled: boolean;
+	public serverOpenAIEnabled: boolean;
 
 	@Column('varchar', {
-		length: 50,
+		length: 1024,
 		nullable: true,
 	})
-	public serverGeminiApiKey: string | null;
+	public serverOpenAIApiKey: string | null;
 
 	@Column('varchar', {
-		length: 50,
-		default: 'gemini-2.0-flash',
+		length: 512,
 		nullable: true,
 	})
-	public serverGeminiModels: string;
+	public serverOpenAIBaseURL: string | null;
+
+	@Column('integer', {
+		default: 12,
+	})
+	public llmUsageRetentionMonths: number;
+
+	@Column('timestamp with time zone', {
+		default: () => 'now()',
+	})
+	public llmUsageStartedAt: Date;
+
+	/**
+	 * サーバー提供 LLM の接続先 ID を計算するための非公開の鍵 (API で公開しない)
+	 */
+	@Column('varchar', {
+		length: 64,
+		nullable: true,
+	})
+	public serverOpenAIDestinationKey: string | null;
+
+	@Column('varchar', {
+		length: 512,
+		default: 'gpt-4o-mini',
+		nullable: false,
+	})
+	public serverOpenAIModels: string;
+
+	@Column('double precision', {
+		nullable: true,
+	})
+	public serverOpenAITemperature: number | null;
+
+	@Column('integer', {
+		nullable: true,
+	})
+	public serverOpenAIMaxTokens: number | null;
+
+	@Column('double precision', {
+		nullable: true,
+	})
+	public serverOpenAITopP: number | null;
+
+	@Column('varchar', {
+		length: 64,
+		nullable: true,
+	})
+	public serverOpenAIReasoningEffort: string | null;
+
+	@Column('varchar', {
+		length: 8192,
+		nullable: true,
+	})
+	public serverOpenAIExtraParams: string | null;
 
 	@Column('varchar', {
 		length: 1024,
@@ -1097,7 +1510,6 @@ export class MiMeta {
 	})
 	public customCursorWaitUrl: string | null;
 
-	// Contact Form Settings
 	@Column('boolean', {
 		default: true,
 	})
@@ -1119,7 +1531,15 @@ export class MiMeta {
 	public contactFormCategories: ContactFormCategory[];
 }
 
+export interface ContactFormCategory {
+	key: string; // カテゴリキー (例: 'bug_report', 'feature_request')
+	text: string; // 表示テキスト (例: 'バグ報告', 'Bug Report')
+	enabled: boolean; // 有効/無効フラグ
+	order: number; // 表示順序
+	isDefault: boolean; // デフォルトカテゴリフラグ
+}
+
 export type SoftwareSuspension = {
-	software: string;
-	versionRange: string;
+	software: string,
+	versionRange: string,
 };

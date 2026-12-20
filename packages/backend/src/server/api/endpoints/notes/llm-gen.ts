@@ -4,23 +4,22 @@
  */
 
 import ms from 'ms';
-import { Inject, Injectable } from '@nestjs/common';
-import type { MiMeta } from '@/models/_.js';
+import { Injectable } from '@nestjs/common';
 import { Endpoint } from '@/server/api/endpoint-base.js';
-import { RoleService } from '@/core/RoleService.js';
-import { HttpRequestService } from '@/core/HttpRequestService.js';
-import { DI } from '@/di-symbols.js';
+import { ServerLlmGenerationError, ServerLlmGenerationService } from '@/core/ServerLlmGenerationService.js';
+import { llmUsagePurposes } from '@/core/LlmUsageService.js';
 import { ApiError } from '../../error.js';
 
 export const meta = {
 	tags: ['notes'],
 
 	requireCredential: true,
-	requireRolePolicy: 'canUseGeminiLLMAPI',
+	requiredRolePolicy: 'canUseGeminiLLMAPI',
 
 	kind: 'write:notes',
 
 	limit: {
+		key: 'notes-llm-generation',
 		duration: ms('1hour'),
 		max: 30,
 		minInterval: ms('10sec'),
@@ -51,10 +50,11 @@ export const meta = {
 			id: '58f1cb83-fb0b-47be-9dc8-0cf39ecf44e2',
 		},
 
-		accessDenied: {
-			message: 'Access denied. Requires canUseGeminiLLMAPI role.',
-			code: 'ACCESS_DENIED',
-			id: '5eb8d909-2540-4970-90b8-dd6f86088121',
+		destinationMismatch: {
+			message: 'Server LLM destination has changed.',
+			code: 'LLM_DESTINATION_MISMATCH',
+			id: 'b47a1356-514c-4f34-b09d-0f4642f2a7b4',
+			httpStatusCode: 409,
 		},
 	},
 } as const;
@@ -62,19 +62,18 @@ export const meta = {
 export const paramDef = {
 	type: 'object',
 	properties: {
-		text: { type: 'string' },
-		prompt: { type: 'string' },
+		text: { type: 'string', maxLength: 131072 },
+		prompt: { type: 'string', maxLength: 131072 },
+		baseUrl: { type: 'string', nullable: true },
+		apiKey: { type: 'string', nullable: true },
+		model: { type: 'string', nullable: true, maxLength: 512 },
+		purpose: { type: 'string', enum: llmUsagePurposes, default: 'other' },
+		expectedDestinationId: { type: 'string', nullable: true, maxLength: 64 },
 		fileUris: {
 			type: 'array',
 			nullable: true,
-			items: {
-				type: 'object',
-				properties: {
-					mimeType: { type: 'string' },
-					fileUri: { type: 'string' },
-				},
-				required: ['mimeType', 'fileUri'],
-			},
+			items: { type: 'string' },
+			maxItems: 4,
 		},
 	},
 	required: ['text', 'prompt'],
@@ -83,89 +82,39 @@ export const paramDef = {
 @Injectable()
 export default class extends Endpoint<typeof meta, typeof paramDef> {
 	constructor(
-		@Inject(DI.meta)
-		private serverSettings: MiMeta,
-
-		private httpRequestService: HttpRequestService,
-		private roleService: RoleService,
+		private serverLlmGenerationService: ServerLlmGenerationService,
 	) {
-		super(meta, paramDef, async (ps, me) => {
-			const policies = await this.roleService.getUserPolicies(me.id);
-
-			if (!policies.canUseGeminiLLMAPI) {
-				throw new ApiError(meta.errors.accessDenied);
-			}
-
+		super(meta, paramDef, async (ps, me, _token, _file, _cleanup, _ip, _headers, signal) => {
 			if (ps.text == null || ps.text === '') {
 				throw new ApiError(meta.errors.emptyText);
 			}
-
 			if (ps.prompt == null || ps.prompt === '') {
 				throw new ApiError(meta.errors.emptyPrompt);
 			}
 
-			// metaからサーバー設定を取得
-			const serverGeminiEnabled = this.serverSettings.serverGeminiEnabled;
-			const serverGeminiApiKey = this.serverSettings.serverGeminiApiKey;
-			const serverGeminiModels = this.serverSettings.serverGeminiModels;
-
-			if (!serverGeminiEnabled) {
-				throw new ApiError(meta.errors.llmNotEnabled);
-			}
-
-			if (!serverGeminiApiKey) {
-				throw new ApiError(meta.errors.llmApiError, 'Gemini API key is not configured on server');
-			}
-
-			// リクエストボディのコンテンツ部分を作成
-			const parts: any[] = [{ text: ps.text }];
-
-			// ファイルURIがある場合は追加
-			if (ps.fileUris && ps.fileUris.length > 0) {
-				for (const fileInfo of ps.fileUris) {
-					parts.push({
-						file_data: {
-							mime_type: fileInfo.mimeType,
-							file_uri: fileInfo.fileUri,
-						},
-					});
-				}
-			}
-
-			// リクエストボディの作成
-			const requestBody = JSON.stringify({
-				system_instruction: {
-					parts: [{ text: ps.prompt }],
-				},
-				contents: [{
-					parts: parts,
-				}],
-			});
-
-			// Gemini APIへのリクエスト
 			try {
-				const url = `https://generativelanguage.googleapis.com/v1beta/models/${serverGeminiModels}:generateContent?key=${serverGeminiApiKey}`;
-
-				const response = await this.httpRequestService.send(url, {
-					method: 'POST',
-					headers: {
-						'Content-Type': 'application/json',
-					},
-					body: requestBody,
-					timeout: 30000, // 30秒タイムアウト
-					isLocalAddressAllowed: false,
-				}, {
-					throwErrorWhenResponseNotOk: true,
+				const generated = await this.serverLlmGenerationService.generate({
+					userId: me.id,
+					purpose: ps.purpose ?? 'other',
+					text: ps.text,
+					prompt: ps.prompt,
+					baseUrl: ps.baseUrl,
+					apiKey: ps.apiKey,
+					model: ps.model,
+					expectedDestinationId: ps.expectedDestinationId,
+					fileUris: ps.fileUris,
+					signal,
 				});
-
-				// JSONレスポンスを返す
-				const responseData = await response.json();
-				return responseData;
+				return generated.response;
 			} catch (error) {
-				// エラーの詳細を記録
-				console.error('LLM API error:', error);
-				const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred';
-				throw new ApiError(meta.errors.llmApiError, errorMessage);
+				if (error instanceof ServerLlmGenerationError) {
+					if (error.code === 'LLM_NOT_ENABLED') throw new ApiError(meta.errors.llmNotEnabled);
+					if (error.code === 'LLM_DESTINATION_MISMATCH') throw new ApiError(meta.errors.destinationMismatch);
+					if (error.code === 'ABORTED') throw error;
+					console.error('LLM API error:', error.message);
+					throw new ApiError(meta.errors.llmApiError, error.message);
+				}
+				throw error;
 			}
 		});
 	}

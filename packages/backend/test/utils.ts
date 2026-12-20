@@ -145,6 +145,23 @@ export const signup = async (params?: Partial<misskey.Endpoints['signup']['req']
 
 	const res = await api('signup', q);
 
+	// 未認証での閲覧を前提にしたテストが多いため、テスト用ユーザーでは
+	// requireSigninToViewContents を明示的に無効にしておく。
+	// 既定値は現在 false だが、インスタンス設定 defaultRequireSigninToViewContents を
+	// true にしている環境でも既存テストが同じ前提で動くようにするための防御。
+	const body = res.body as { token?: string, requireSigninToViewContents?: boolean } | null;
+	if (body?.token != null) {
+		const updateRes = await api('i/update', { requireSigninToViewContents: false }, { token: body.token } as UserToken);
+		// 期待値がサインアップレスポンスから組み立てられるテスト(users.ts等)と齟齬が出ないよう、
+		// 返却オブジェクト側も更新後の値に揃える。
+		// forkのUserEntityServiceは false のとき undefined(キー自体を落とす) でpackするため、
+		// ここでもキーを落とす。
+		// ただし api は非2xxでも例外を投げないため、i/update が成功した場合に限り返却値を書き換える
+		if (updateRes.status >= 200 && updateRes.status < 300) {
+			delete body.requireSigninToViewContents;
+		}
+	}
+
 	return res.body;
 };
 
@@ -299,13 +316,17 @@ interface UploadOptions {
 	name?: string;
 	/** A Blob can be provided instead of path */
 	blob?: Blob;
+	/** The folder ID to upload the file to */
+	folderId?: string;
+	/** Whether to force upload even if a duplicate file hash exists */
+	force?: boolean;
 }
 
 /**
  * Upload file
  * @param user User
  */
-export const uploadFile = async (user?: UserToken, { path, name, blob }: UploadOptions = {}): Promise<{
+export const uploadFile = async (user?: UserToken, { path, name, blob, folderId, force }: UploadOptions = {}): Promise<{
 	status: number,
 	headers: Headers,
 	body: misskey.entities.DriveFile | null
@@ -323,9 +344,12 @@ export const uploadFile = async (user?: UserToken, { path, name, blob }: UploadO
 		basename(absPath.toString()),
 	);
 
-	formData.append('force', 'true');
+	formData.append('force', (force ?? true) ? 'true' : 'false');
 	if (name) {
 		formData.append('name', name);
+	}
+	if (folderId) {
+		formData.append('folderId', folderId);
 	}
 
 	const headers: Record<string, string> = {};
@@ -369,13 +393,13 @@ export const uploadUrl = async (user: UserToken, url: string): Promise<misskey.e
 	return catcher;
 };
 
-export function connectStream<C extends keyof misskey.Channels>(user: UserToken, channel: C, listener: (message: Record<string, any>) => any, params?: misskey.Channels[C]['params']): Promise<WebSocket> {
+export function connectStream<C extends keyof misskey.Channels>(user: UserToken | null, channel: C, listener: (message: Record<string, any>) => any, params?: misskey.Channels[C]['params']): Promise<WebSocket> {
 	return new Promise((res, rej) => {
 		const url = new URL(`ws://127.0.0.1:${port}/streaming`);
 		const options: ClientOptions = {};
-		if (user.bearer) {
+		if (user?.bearer) {
 			options.headers = { Authorization: `Bearer ${user.token}` };
-		} else {
+		} else if (user) {
 			url.searchParams.set('i', user.token);
 		}
 		const ws = new WebSocket(url, options);
@@ -642,6 +666,20 @@ export async function sendEnvResetRequest() {
 
 	if (res.status !== 200) {
 		throw new Error('server env update failed.');
+	}
+}
+
+export async function sendEnvStartRequest() {
+	const res = await fetch(
+		`http://localhost:${port + 1000}/env-start`,
+		{
+			method: 'POST',
+			body: JSON.stringify({}),
+		},
+	);
+
+	if (res.status !== 200) {
+		throw new Error('server env start failed.');
 	}
 }
 

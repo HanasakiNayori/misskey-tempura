@@ -13,6 +13,7 @@ import { FeaturedService } from '@/core/FeaturedService.js';
 import { isUserRelated } from '@/misc/is-user-related.js';
 import { CacheService } from '@/core/CacheService.js';
 import { QueryService } from '@/core/QueryService.js';
+import type { Packed } from '@/misc/json-schema.js';
 
 export const meta = {
 	tags: ['notes'],
@@ -20,7 +21,8 @@ export const meta = {
 	requireCredential: false,
 	kind: 'read:notes',
 	allowGet: true,
-	cacheSec: 3600,
+	// 匿名公開の設定変更が即時に反映されるよう、匿名応答はキャッシュさせない
+	noStoreWhenAnonymous: true,
 
 	res: {
 		type: 'array',
@@ -61,7 +63,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 		private queryService: QueryService,
 	) {
 		super(meta, paramDef, async (ps, me) => {
-			if (!this.serverSettings.entranceShowFeatured && !me) {
+			if (!this.serverSettings.allowAnonymousFeatured && !me) {
 				return [];
 			}
 
@@ -82,7 +84,6 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			if (ps.untilId) {
 				noteIds = noteIds.filter(id => id < ps.untilId!);
 			}
-			noteIds = noteIds.slice(0, ps.limit);
 
 			if (noteIds.length === 0) {
 				return [];
@@ -91,10 +92,12 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			const [
 				userIdsWhoMeMuting,
 				userIdsWhoBlockingMe,
+				userProfile,
 			] = me ? await Promise.all([
 				this.cacheService.userMutingsCache.fetch(me.id),
 				this.cacheService.userBlockedCache.fetch(me.id),
-			]) : [new Set<string>(), new Set<string>()];
+				this.cacheService.userProfileCache.fetch(me.id),
+			]) : [new Set<string>(), new Set<string>(), null];
 
 			const query = this.notesRepository.createQueryBuilder('note')
 				.where('note.id IN (:...noteIds)', { noteIds: noteIds })
@@ -107,6 +110,9 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 
 			this.queryService.generateBlockedHostQueryForNote(query);
 			this.queryService.generateSuspendedUserQueryForNote(query);
+			if (me == null) {
+				this.queryService.generateUgcVisibilityQueryForVisitor(query);
+			}
 
 			const notes = (await query.getMany()).filter(note => {
 				if (me && isUserRelated(note, userIdsWhoBlockingMe)) return false;
@@ -117,7 +123,16 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 
 			notes.sort((a, b) => a.id > b.id ? -1 : 1);
 
-			return await this.noteEntityService.packMany(notes, me);
+			if ((userProfile?.blockedInstances ?? []).length === 0) {
+				return await this.noteEntityService.packMany(notes.slice(0, ps.limit), me);
+			}
+
+			const packedNotes: Packed<'Note'>[] = [];
+			for (let offset = 0; offset < notes.length && packedNotes.length < ps.limit; offset += ps.limit) {
+				packedNotes.push(...await this.noteEntityService.packMany(notes.slice(offset, offset + ps.limit), me));
+			}
+
+			return packedNotes.slice(0, ps.limit);
 		});
 	}
 }

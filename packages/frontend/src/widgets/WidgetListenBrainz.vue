@@ -31,7 +31,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
+import { computed, watch, onUnmounted } from 'vue';
 import { useWidgetPropsManager } from './widget.js';
 import type { WidgetComponentEmits, WidgetComponentExpose, WidgetComponentProps } from './widget.js';
 import type { GetFormResultType } from '@/utility/form.js';
@@ -42,6 +42,7 @@ import { i18n } from '@/i18n.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { $i } from '@/i.js';
 import MkMfm from '@/components/global/MkMfm.js';
+import { useListenBrainzNowPlaying } from '@/composables/use-listenbrainz.js';
 
 const name = 'listenBrainz' as const;
 
@@ -85,9 +86,12 @@ const emit = defineEmits<WidgetComponentEmits<WidgetProps>>();
 
 const { widgetProps, configure, save } = useWidgetPropsManager(name, widgetPropsDef, props, emit);
 
-const playingNow = ref(false);
-const trackMetadata = ref<any>(null);
-const fetching = ref(true);
+const {
+	playingNow,
+	trackMetadata,
+	fetching,
+	refresh: fetchPlayingNow,
+} = useListenBrainzNowPlaying(() => widgetProps.userId);
 let intervalId: number | null = null;
 
 const formattedNote = computed(() => {
@@ -124,30 +128,6 @@ const formattedNote = computed(() => {
 	);
 });
 
-const fetchPlayingNow = async () => {
-	if (!widgetProps.userId) {
-		fetching.value = false;
-		playingNow.value = false;
-		trackMetadata.value = null;
-		return;
-	}
-	fetching.value = true;
-
-	const url = `https://api.listenbrainz.org/1/user/${widgetProps.userId}/playing-now`;
-	const response = await window.fetch(url);
-	const data = await response.json();
-
-	if (data.payload.count > 0) {
-		playingNow.value = true;
-		trackMetadata.value = data.payload.listens[0].track_metadata;
-	} else {
-		playingNow.value = false;
-		trackMetadata.value = null;
-	}
-
-	fetching.value = false;
-};
-
 const postNote = async () => {
 	if (!trackMetadata.value) return;
 
@@ -158,20 +138,12 @@ const postNote = async () => {
 	});
 };
 
-watch(() => widgetProps.userId, fetchPlayingNow, { immediate: true });
-
 watch(() => widgetProps.refreshIntervalSec, (newInterval) => {
 	if (intervalId) window.clearInterval(intervalId);
 	if (newInterval > 0) {
 		intervalId = window.setInterval(fetchPlayingNow, newInterval * 1000);
 	}
 }, { immediate: true });
-
-onMounted(() => {
-	if (widgetProps.refreshIntervalSec > 0) {
-		intervalId = window.setInterval(fetchPlayingNow, widgetProps.refreshIntervalSec * 1000);
-	}
-});
 
 onUnmounted(() => {
 	if (intervalId) window.clearInterval(intervalId);

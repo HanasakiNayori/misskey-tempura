@@ -15,7 +15,6 @@ SPDX-License-Identifier: AGPL-3.0-only
 		:class="$style.menuDrawerBg"
 		class="_modalBg"
 		@click="drawerMenuShowing = false"
-		@touchstart.passive="drawerMenuShowing = false"
 	></div>
 </Transition>
 
@@ -41,7 +40,6 @@ SPDX-License-Identifier: AGPL-3.0-only
 		:class="$style.widgetsDrawerBg"
 		class="_modalBg"
 		@click="widgetsShowing = false"
-		@touchstart.passive="widgetsShowing = false"
 	></div>
 </Transition>
 
@@ -57,12 +55,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 	</div>
 </Transition>
 
-<component
-	:is="popup.component"
+<XPopup
 	v-for="popup in popups"
 	:key="popup.id"
-	v-bind="popup.props"
-	v-on="popup.events"
+	:popup="popup"
 />
 
 <component
@@ -89,6 +85,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <XStreamIndicator/>
 
+<div id="iosBlurFix"></div>
+
 <div v-if="pendingApiRequestsCount > 0" id="wait"></div>
 
 <div v-if="dev" id="devTicker"><span style="animation: dev-ticker-blink 2s infinite;">DEV BUILD</span></div>
@@ -104,9 +102,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 <script lang="ts" setup>
 import { defineAsyncComponent, ref, TransitionGroup } from 'vue';
 import * as Misskey from 'misskey-js';
+import { isSafeMode } from '@@/js/config.js';
 import { swInject } from './sw-inject.js';
 import XNotification from './notification.vue';
-import { isSafeMode } from '@@/js/config.js';
+import XPopup from './popup.vue';
 import { popups } from '@/os.js';
 import { unisonReload } from '@/utility/unison-reload.js';
 import { miLocalStorage } from '@/local-storage.js';
@@ -119,6 +118,7 @@ import { prefer } from '@/preferences.js';
 import { globalEvents } from '@/events.js';
 import { store } from '@/store.js';
 import XNavbar from '@/ui/_common_/navbar.vue';
+import { useLlmTaskCenterMaintenance } from '@/composables/useLlmTaskCenterMaintenance.js';
 
 const XStreamIndicator = defineAsyncComponent(() => import('./stream-indicator.vue'));
 const XWidgets = defineAsyncComponent(() => import('./widgets.vue'));
@@ -160,6 +160,7 @@ function exitSafeMode() {
 }
 
 if ($i) {
+	useLlmTaskCenterMaintenance();
 	if (store.s.realtimeMode) {
 		const connection = useStream().useChannel('main');
 		connection.on('notification', onNotification);
@@ -236,11 +237,11 @@ if ($i) {
 }
 .transition_notification_enterFrom {
 	opacity: 0;
-	transform: translateX(250px);
+	transform: translateX(var(--notificationSlideOffset, 250px));
 }
 .transition_notification_leaveTo {
 	opacity: 0;
-	transform: translateX(-250px);
+	transform: translateX(calc(-1 * var(--notificationSlideOffset, 250px)));
 }
 
 .menuDrawerBg {
@@ -305,6 +306,16 @@ if ($i) {
 	padding: 0 var(--MI-margin);
 	pointer-events: none;
 	display: flex;
+
+	&.notificationsPosition_rightTop,
+	&.notificationsPosition_rightBottom {
+		--notificationSlideOffset: 250px;
+	}
+
+	&.notificationsPosition_leftTop,
+	&.notificationsPosition_leftBottom {
+		--notificationSlideOffset: -250px;
+	}
 
 	&.notificationsPosition_leftTop {
 		top: var(--MI-margin);
@@ -462,5 +473,19 @@ if ($i) {
 	font-size: 14px;
 	pointer-events: none;
 	user-select: none;
+}
+
+// iOS 27のPWAで画面上部にブラーがかかる問題のワークアラウンド
+#iosBlurFix {
+	position: fixed;
+	top: 0;
+	left: 0;
+	right: 0;
+	height: 11px;
+	z-index: 2147483647;
+	pointer-events: none;
+	background-color: var(--MI_THEME-bg);
+	-webkit-background-clip: text;
+	background-clip: text;
 }
 </style>

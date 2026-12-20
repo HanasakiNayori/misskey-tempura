@@ -35,11 +35,20 @@ interface IEndpointMetaBase {
 	readonly requireModerator?: boolean;
 
 	/**
+	 * サブモデレーター (Moderator / MainModerator / Admin ロール) が利用できるか
+	 * requireModerator より緩い階級で許可したいエンドポイントに指定する
+	 */
+	readonly requireSubModerator?: boolean;
+
+	/**
 	 * Administrator権限を必要とするか
 	 */
 	readonly requireAdmin?: boolean;
 
-	readonly requiredRolePolicy?: KeyOf<'RolePolicies'>;
+	/**
+	 * 要求するロールポリシー。配列で指定した場合はすべて満たす必要がある。
+	 */
+	readonly requiredRolePolicy?: KeyOf<'RolePolicies'> | ReadonlyArray<KeyOf<'RolePolicies'>>;
 
 	/**
 	 * 引っ越し済みのユーザーによるリクエストを禁止するか
@@ -105,12 +114,19 @@ interface IEndpointMetaBase {
 	 * 正常応答をキャッシュ (Cache-Control: public) する秒数
 	 */
 	readonly cacheSec?: number;
+
+	/**
+	 * 匿名(GET・未認証)の応答をキャッシュさせないか(Cache-Control: no-store を付与するか)
+	 * 省略した場合は false として解釈されます。cacheSec とは併用できません。
+	 */
+	readonly noStoreWhenAnonymous?: boolean;
 }
 
-export type IEndpointMeta = (Omit<IEndpointMetaBase, 'requireCrential' | 'requireModerator' | 'requireAdmin'> & {
+export type IEndpointMeta = (Omit<IEndpointMetaBase, 'requireCrential' | 'requireModerator' | 'requireAdmin' | 'requireSubModerator'> & {
 	requireCredential?: false,
 	requireAdmin?: false,
 	requireModerator?: false,
+	requireSubModerator?: false,
 }) | (Omit<IEndpointMetaBase, 'secure'> & {
 	secure: true,
 }) | (Omit<IEndpointMetaBase, 'requireCredential' | 'kind'> & {

@@ -10,7 +10,7 @@ import sharp from 'sharp';
 import type { Sharp } from 'sharp';
 import { sharpBmp } from '@misskey-dev/sharp-read-bmp';
 import { In, IsNull } from 'typeorm';
-import { DeleteObjectCommandInput, PutObjectCommandInput, NoSuchKey } from '@aws-sdk/client-s3';
+import type { DeleteObjectCommandInput, PutObjectCommandInput } from '@aws-sdk/client-s3';
 import * as Redis from 'ioredis';
 import { DI } from '@/di-symbols.js';
 import type { DriveFilesRepository, UsersRepository, DriveFoldersRepository, UserProfilesRepository, MiMeta } from '@/models/_.js';
@@ -115,6 +115,9 @@ export class DriveService {
 
 		@Inject(DI.driveFoldersRepository)
 		private driveFoldersRepository: DriveFoldersRepository,
+
+		@Inject(DI.redis)
+		private redisClient: Redis.Redis,
 
 		@Inject(DI.redisForSub)
 		private redisForSub: Redis.Redis,
@@ -434,6 +437,8 @@ export class DriveService {
 			.catch(
 				err => {
 					this.registerLogger.error(`Upload Failed: key = ${key}, filename = ${filename}`, err);
+					// エラーを握りつぶすと DB に実体の無いレコードが登録されるため、上位へ伝播させる
+					throw err;
 				},
 			);
 	}
@@ -525,6 +530,16 @@ export class DriveService {
 			ext ?? info.type.ext,
 		);
 
+		const folder = folderId
+			? await this.driveFoldersRepository.findOneBy({
+				id: folderId,
+				userId: user ? user.id : IsNull(),
+			})
+			: null;
+		if (folderId && folder == null) {
+			throw new IdentifiableError('b9adda75-abe9-4c6d-bf12-b5575833960d', 'No such folder.');
+		}
+
 		if (user && !force) {
 		// Check if there is a file with the same hash
 			const matched = await this.driveFilesRepository.findOneBy({
@@ -588,21 +603,6 @@ export class DriveService {
 		}
 		//#endregion
 
-		const fetchFolder = async () => {
-			if (!folderId) {
-				return null;
-			}
-
-			const driveFolder = await this.driveFoldersRepository.findOneBy({
-				id: folderId,
-				userId: user ? user.id : IsNull(),
-			});
-
-			if (driveFolder == null) throw new Error('folder-not-found');
-
-			return driveFolder;
-		};
-
 		const properties: {
 			width?: number;
 			height?: number;
@@ -618,8 +618,6 @@ export class DriveService {
 		}
 
 		const profile = user ? await this.userProfilesRepository.findOneBy({ userId: user.id }) : null;
-
-		const folder = await fetchFolder();
 
 		let file = new MiDriveFile();
 		file.id = this.idService.gen();
@@ -756,8 +754,41 @@ export class DriveService {
 				skipSensitiveDetection: true,
 			});
 
+			// 再ダウンロード時に元サーバーが別の内容を返すことがあるため、
+			// addFile と同じくアップロード可能なファイル形式かを確認する
+			if (file.userId != null) {
+				const policies = await this.roleService.getUserPolicies(file.userId);
+				const allowedMimeTypes = policies.uploadableFileTypes;
+				const isAllowed = allowedMimeTypes.some((mimeType) => {
+					if (mimeType === '*' || mimeType === '*/*') return true;
+					if (mimeType.endsWith('/*')) {
+						return info.type.mime.startsWith(mimeType.slice(0, -1));
+					}
+					return info.type.mime === mimeType;
+				});
+				if (!isAllowed) {
+					this.registerLogger.warn(`Skip Re-Cache (Unallowed file type: ${info.type.mime}): DriveFile://${fileId}`);
+					return;
+				}
+			}
+
 			const newFile = await this.save(file, path, name, info.type.mime, info.md5, info.size, true);
 			this.registerLogger.succ(`drive file has been Re-Cached ${file.src} -> ${newFile.url}`);
+
+			// addFile と同じくリモートユーザーのドライブ容量上限を適用する。
+			// 再キャッシュは容量超過で直リンクに戻されたファイルを復活させる経路なので、
+			// ここで上限を確認しないと上限が意味をなさない
+			if (file.userId != null && file.userHost != null) {
+				const user = await this.usersRepository.findOneBy({ id: file.userId });
+				if (user != null) {
+					const policies = await this.roleService.getUserPolicies(user.id);
+					const driveCapacity = 1024 * 1024 * policies.driveCapacityMb;
+					const usage = await this.driveFileEntityService.calcDriveUsageOf(user);
+					if (driveCapacity < usage) {
+						await this.expireOldFile(user as MiRemoteUser, driveCapacity);
+					}
+				}
+			}
 		} catch (err) {
 			this.registerLogger.warn(`Fail to Re-Cache Remote file: ${err}`);
 		} finally {
@@ -775,12 +806,14 @@ export class DriveService {
 
 		try {
 			// NX ensures we only acquire if the key does not exist; PX sets an expiry to avoid deadlocks.
-			const acquired = await this.redisForSub.set(key, '1', 'PX', ttlMs, 'NX');
+			// 購読専用接続 (redisForSub) は subscribe モードのため SET/DEL を受け付けないので、
+			// 通常接続を使う。
+			const acquired = await this.redisClient.set(key, '1', 'PX', ttlMs, 'NX');
 			if (acquired !== 'OK') return null;
 
 			return async () => {
 				try {
-					await this.redisForSub.del(key);
+					await this.redisClient.del(key);
 				} catch (err) {
 					this.registerLogger.warn(`Failed to release re-cache lock for ${key}: ${err}`);
 				}

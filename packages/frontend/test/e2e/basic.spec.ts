@@ -3,14 +3,18 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { test } from './fixtures.js';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { test, expect } from './fixtures.js';
 import {
 	// const
 	ADMIN_SETUP_PASSWORD, BASE_URL,
 	// locator helper
 	locateMkInput, locateMkSwitch, locateMkTextarea,
 	// utils
-	registerUser, resetState, visitHome, closeUserSetupDialog, postNote,
+	registerUser, resetState, visitHome, closeUserSetupDialog, postNote, api,
+	acceptSignupRules, acceptSignupInviteCheck, createInvitationCode,
 	// page utils
 	waitApiResponse, signIn,
 } from './utils.js';
@@ -45,9 +49,13 @@ test.describe('Before setup instance', () => {
 });
 
 test.describe('After setup instance', () => {
+	let invitationCode: string;
+
 	test.beforeEach(async () => {
 		await resetState();
-		await registerUser('admin', 'pass', true);
+		const admin = await registerUser('admin', 'pass', true);
+		// fork では disableRegistration が既定で true なので、実在する招待コードが必要
+		invitationCode = await createInvitationCode(admin.token);
 	});
 
 	test('successfully loads', async ({ page }) => {
@@ -65,14 +73,15 @@ test.describe('After setup instance', () => {
 		await page.getByTestId('modal-dialog-ok').click();
 		await page.getByTestId('signup-rules-continue').click();
 
+		// fork固有の招待コード確認ステップ
+		await acceptSignupInviteCheck(page, invitationCode);
+
 		test.expect(await page.getByTestId('signup-submit').isDisabled()).toBeTruthy();
 		await locateMkInput(page, 'signup-username').fill('alice');
 		test.expect(await page.getByTestId('signup-submit').isDisabled()).toBeTruthy();
 		await locateMkInput(page, 'signup-password').fill('alice1234');
 		test.expect(await page.getByTestId('signup-submit').isDisabled()).toBeTruthy();
 		await locateMkInput(page, 'signup-password-retype').fill('alice1234');
-		test.expect(await page.getByTestId('signup-submit').isDisabled()).toBeTruthy();
-		await locateMkInput(page, 'signup-invitation-code').fill('test-invitation-code');
 		test.expect(await page.getByTestId('signup-submit').isDisabled()).toBeFalsy();
 
 		const signupResponse = waitApiResponse(page, '/api/signup');
@@ -85,10 +94,8 @@ test.describe('After setup instance', () => {
 		await visitHome(page);
 
 		await page.getByTestId('signup').click();
-		await locateMkSwitch(page, 'signup-rules-notes-agree').click();
-		await page.getByTestId('modal-dialog-ok').click();
-		test.expect(await page.getByTestId('signup-rules-continue').isDisabled()).toBeFalsy();
-		await page.getByTestId('signup-rules-continue').click();
+		await acceptSignupRules(page);
+		await acceptSignupInviteCheck(page, invitationCode);
 
 		await locateMkInput(page, 'signup-username').fill('alice');
 		await locateMkInput(page, 'signup-password').fill('alice1234');
@@ -146,7 +153,8 @@ test.describe('After user signup', () => {
 		await locateMkInput(page, 'signin-username').fill('alice');
 		await page.keyboard.press('Enter');
 
-		await page.getByText('This account has been suspended due to').waitFor({ timeout: 10000 });
+		// UIの言語がテスト環境のロケールに依存しないよう、英語・日本語どちらの文言でも検出する
+		await page.getByText(/This account has been suspended due to|このアカウントは、サーバーの利用規約に違反/).waitFor({ timeout: 10000 });
 	});
 });
 
@@ -187,18 +195,85 @@ test.describe('After user signed in', () => {
 });
 
 test.describe('After user setup', () => {
+	let admin: RegisteredUser;
+
 	test.beforeEach(async ({ page }) => {
 		await resetState();
-		await registerUser('admin', 'pass', true);
+		admin = await registerUser('admin', 'pass', true);
 		await registerUser('alice', 'alice1234');
 		await signIn(page, 'alice', 'alice1234');
 
-		// 表示に時間がかかるのでデフォルト秒数だとタイムアウトする
 		await closeUserSetupDialog(page);
 	});
 
 	test('note', async ({ page }) => {
 		await postNote(page, 'Hello, Misskey!');
+	});
+
+	test('cancelling during a multipart upload does not complete or post the note', async ({ page }) => {
+		await api(BASE_URL, 'admin/roles/update-default-policies', {
+			i: admin.token,
+			policies: { maxFileSizeMb: 200 },
+		});
+		await page.reload();
+		const userSetupClose = page.locator('[data-testid="user-setup-dialog"] [data-testid="modal-window-close"]');
+		if (await userSetupClose.waitFor({ state: 'visible', timeout: 2000 }).then(() => true).catch(() => false)) {
+			await userSetupClose.click();
+			await page.getByTestId('modal-dialog-ok').click();
+		}
+
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'misskey-upload-test-'));
+		const largeFilePath = path.join(dir, 'large.bin');
+		const fd = fs.openSync(largeFilePath, 'w');
+		fs.ftruncateSync(fd, 96 * 1024 * 1024);
+		fs.closeSync(fd);
+
+		let partRequests = 0;
+		let completeRequests = 0;
+		let abortRequests = 0;
+		let noteCreateRequests = 0;
+
+		try {
+			await page.route('**/api/drive/files/create-multipart-upload', route => route.fulfill({ json: { id: 'upload-id' } }));
+			await page.route('**/api/drive/files/upload-multipart-part', async route => {
+				partRequests++;
+				await new Promise(resolve => setTimeout(resolve, 600));
+				await route.fulfill({ json: {} });
+			});
+			await page.route('**/api/drive/files/complete-multipart-upload', route => {
+				completeRequests++;
+				return route.fulfill({ json: { id: 'uploaded-file' } });
+			});
+			await page.route('**/api/drive/files/abort-multipart-upload', route => {
+				abortRequests++;
+				return route.fulfill({ json: {} });
+			});
+			await page.route('**/api/notes/create', route => {
+				noteCreateRequests++;
+				return route.fulfill({ status: 400, json: { error: { message: 'test', code: 'TEST', id: 'test' } } });
+			});
+
+			await page.getByTestId('open-post-form').click();
+			await page.getByTestId('post-form-text').fill('cancel while uploading');
+
+			const fileChooserPromise = page.waitForEvent('filechooser');
+			await page.locator('button:has(.ti-photo-plus)').click();
+			const fileChooser = await fileChooserPromise;
+			await fileChooser.setFiles(largeFilePath);
+
+			await expect(page.getByTestId('post-form-submit')).toBeEnabled();
+			await page.getByTestId('post-form-submit').click();
+			await expect.poll(() => partRequests).toBeGreaterThan(0);
+			await page.keyboard.press('Escape');
+			await page.getByTestId('modal-dialog-ok').click();
+			await page.waitForTimeout(1500);
+
+			expect(completeRequests).toBe(0);
+			expect(noteCreateRequests).toBe(0);
+			expect(abortRequests).toBe(1);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
 	});
 
 	test('open note form with hotkey', async ({ page }) => {

@@ -16,6 +16,7 @@ import type { MiMeta, UserIpsRepository } from '@/models/_.js';
 import { createTemp } from '@/misc/create-temp.js';
 import { bindThis } from '@/decorators.js';
 import { RoleService } from '@/core/RoleService.js';
+import { canUseRolePolicy, satisfiesModerationRequirement } from '@/core/RoleAuthorizationPolicy.js';
 import { TelemetryService } from '@/core/telemetry/TelemetryService.js';
 import { MetaService } from '@/core/MetaService.js';
 import type { Config } from '@/config.js';
@@ -23,15 +24,79 @@ import { ApiError } from './error.js';
 import { RateLimiterService } from './RateLimiterService.js';
 import { ApiLoggerService } from './ApiLoggerService.js';
 import { AuthenticateService, AuthenticationError } from './AuthenticateService.js';
+import type { Readable } from 'node:stream';
 import type { FastifyRequest, FastifyReply } from 'fastify';
+import type { MultipartFile } from '@fastify/multipart';
 import type { OnApplicationShutdown } from '@nestjs/common';
 import type { IEndpointMeta, IEndpoint } from './endpoints.js';
+
+/** IPの記録済みかどうかを覚えておくユーザー数の上限 */
+const MAX_USER_IP_HISTORIES = 20_000;
+/** 1ユーザーあたりに覚えておくIP数の上限 */
+const MAX_IPS_PER_USER = 32;
 
 const accessDenied = {
 	message: 'Access denied.',
 	code: 'ACCESS_DENIED',
 	id: '56f35758-7dd5-468b-8439-5d6fb8ec9b8e',
 };
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+	if (signal?.aborted && err === signal.reason) return true;
+	if (err instanceof Error && err.name === 'AbortError') return true;
+	if (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') return true;
+	return false;
+}
+
+const MULTIPART_LIMIT_ERROR_CODES = new Set(['FST_PARTS_LIMIT', 'FST_FIELDS_LIMIT', 'FST_FILES_LIMIT']);
+
+function getMultipartErrorStatusCode(err: unknown): 400 | 413 {
+	const code = typeof err === 'object' && err != null && 'code' in err ? err.code : null;
+	return typeof code === 'string' && MULTIPART_LIMIT_ERROR_CODES.has(code) ? 413 : 400;
+}
+
+/**
+ * multipartのpartを一時ファイルへ書き出す。
+ * クライアントの問題により書き出しできなかった場合はエラーを返し、サーバーの問題により書き出しできなかった場合は例外を投げる。
+ *
+ * ここで `stream.pipeline()` を使ってはいけない。EOFをpush済みだが 'end' はまだ発火していない状態のままdestroyされた
+ * readableに対し、`stream.pipeline()` は発火しない 'end' を待ち続けるため
+ */
+async function writeMultipartFileToTemp(file: Readable, path: string): Promise<Error | null> {
+	const dest = fs.createWriteStream(path);
+
+	// 片方が失敗するともう片方は完了しなくなるため、先に失敗した側だけを原因として記録する
+	let failed = false;
+	const reading = stream.finished(file, { writable: false }).then(() => null, (err: Error) => {
+		if (failed) return null; // 書き込み側の失敗に巻き込まれた
+		failed = true;
+		return err;
+	});
+	const writing = stream.finished(dest, { readable: false }).then(() => null, (err: Error) => {
+		if (failed) return null; // 読み込み側の失敗に巻き込まれた
+		failed = true;
+		file.destroy(); // partを待ち続けても意味がないので破棄
+		return err;
+	});
+
+	// end: falseにして、書き込み側を終わらせるのはpartの決着を見届けてから自分で行う。
+	// pipe()任せの自動end()はpartが 'end' を発火しないままdestroyされると呼ばれず、
+	// 書き込み側が永久に完了しない (空のpartの直後にlimitへ達した場合など)
+	file.pipe(dest, { end: false });
+
+	const readError = await reading;
+	if (failed) {
+		file.destroy();
+		dest.destroy();
+	} else {
+		dest.end();
+	}
+	const writeError = await writing;
+
+	if (readError != null) return readError;
+	if (writeError != null) throw writeError;
+	return null;
+}
 
 @Injectable()
 export class ApiCallService implements OnApplicationShutdown {
@@ -61,7 +126,7 @@ export class ApiCallService implements OnApplicationShutdown {
 
 		this.userIpHistoriesClearIntervalId = setInterval(() => {
 			this.userIpHistories.clear();
-		}, 1000 * 60 * 60);
+		}, 1000 * 60 * 60).unref();
 	}
 
 	#sendApiError(reply: FastifyReply, err: ApiError): void {
@@ -148,8 +213,35 @@ export class ApiCallService implements OnApplicationShutdown {
 		}
 	}
 
+	#watchClientDisconnect(reply: FastifyReply): {
+		signal: AbortSignal;
+		isClientDisconnected: () => boolean;
+		cleanup: () => void;
+	} {
+		// POST の JSON ボディは Fastify がハンドラ到達前に読み切るため request.raw の 'close' は
+		// 通常完了でも発火する。クライアント切断の検知には reply.raw の 'close' のみを使う。
+		const abortController = new AbortController();
+		const onClose = () => {
+			if (!reply.raw?.writableEnded) {
+				abortController.abort();
+			}
+		};
+		reply.raw?.on('close', onClose);
+		if (reply.raw?.destroyed && !reply.raw?.writableEnded) {
+			abortController.abort();
+		}
+
+		return {
+			signal: abortController.signal,
+			isClientDisconnected: () => abortController.signal.aborted || Boolean(reply.raw?.destroyed && !reply.raw?.writableEnded),
+			cleanup: () => {
+				reply.raw?.off('close', onClose);
+			},
+		};
+	}
+
 	@bindThis
-	public handleRequest(
+	public async handleRequest(
 		endpoint: IEndpoint & { exec: any },
 		request: FastifyRequest<{ Body: Record<string, unknown> | undefined, Querystring: Record<string, unknown> }>,
 		reply: FastifyReply,
@@ -164,27 +256,47 @@ export class ApiCallService implements OnApplicationShutdown {
 			: body?.['i'];
 		if (token != null && typeof token !== 'string') {
 			reply.code(400);
-			return Promise.resolve();
+			return;
 		}
 
-		return this.telemetryService.startSpan('API: ' + endpoint.name, () => this.authenticateService.authenticate(token).then(([user, app]) => {
-			const call = this.call(endpoint, user, app, body, null, request).then((res) => {
-				if (request.method === 'GET' && endpoint.meta.cacheSec && !token && !user) {
-					reply.header('Cache-Control', `public, max-age=${endpoint.meta.cacheSec}`);
+		const { signal, isClientDisconnected, cleanup } = this.#watchClientDisconnect(reply);
+
+		try {
+			if (isClientDisconnected()) return;
+
+			await this.telemetryService.startSpan('API: ' + endpoint.name, () => this.authenticateService.authenticate(token).then(([user, app]) => {
+				if (isClientDisconnected()) return;
+
+				const call = this.call(endpoint, user, app, body, null, request, signal).then((res) => {
+					if (isClientDisconnected()) return;
+
+					if (request.method === 'GET' && !token && !user) {
+						if (endpoint.meta.noStoreWhenAnonymous) {
+							// 匿名公開の可否を設定で切り替えるエンドポイントは、設定変更直後から
+							// 意図しない応答が配信され続けないようキャッシュさせない
+							reply.header('Cache-Control', 'no-store');
+						} else if (endpoint.meta.cacheSec) {
+							reply.header('Cache-Control', `public, max-age=${endpoint.meta.cacheSec}`);
+						}
+					}
+					this.send(reply, res);
+				}).catch((err: unknown) => {
+					if (isClientDisconnected()) return;
+					this.#sendApiError(reply, err as ApiError);
+				});
+
+				if (user) {
+					this.logIp(request, user);
 				}
-				this.send(reply, res);
-			}).catch((err: ApiError) => {
-				this.#sendApiError(reply, err);
-			});
 
-			if (user) {
-				this.logIp(request, user);
-			}
-
-			return call;
-		}).catch(err => {
-			this.#sendAuthenticationError(reply, err);
-		}));
+				return call;
+			}).catch(err => {
+				if (isClientDisconnected()) return;
+				this.#sendAuthenticationError(reply, err);
+			}));
+		} finally {
+			cleanup();
+		}
 	}
 
 	@bindThis
@@ -193,22 +305,63 @@ export class ApiCallService implements OnApplicationShutdown {
 		request: FastifyRequest<{ Body: Record<string, unknown>, Querystring: Record<string, unknown> }>,
 		reply: FastifyReply,
 	): Promise<void> {
-		const multipartData = await request.file().catch(() => {
-			/* Fastify throws if the remote didn't send multipart data. Return 400 below. */
-		});
-		if (multipartData == null) {
+		const files = request.files();
+		let first: IteratorResult<MultipartFile>;
+		try {
+			first = await files.next();
+		} catch (err) {
+			reply.code(getMultipartErrorStatusCode(err));
+			reply.send();
+			return;
+		}
+		if (first.done) {
 			reply.code(400);
 			reply.send();
 			return;
 		}
+		const multipartData = first.value;
 		const [path, cleanup] = await createTemp();
 
 		try {
-			await stream.pipeline(multipartData.file, fs.createWriteStream(path));
+			const multipartError = await writeMultipartFileToTemp(multipartData.file, path);
+
+			// multipartを読み切れなかった場合
+			// クライアント起因なので400
+			if (multipartError != null) {
+				this.logger.debug(`Failed to read the multipart request body: ${multipartError.message}`);
+				reply.code(400);
+				reply.send();
+				return;
+			}
 
 			// ファイルサイズが制限を超えていた場合
-			// なお truncated はストリームを読み切ってからでないと機能しないため、stream.pipeline より後にある必要がある
+			// truncated はストリームを読み切ってからでないと機能しないため、書き出しより後にある必要がある
 			if (multipartData.file.truncated) {
+				reply.code(413);
+				reply.send();
+				return;
+			}
+
+			// ファイルの後に送られたフィールドも受信してから検査する
+			try {
+				const rest = await files.next();
+				if (!rest.done) {
+					rest.value.file.resume();
+					reply.code(413);
+					reply.send();
+					return;
+				}
+			} catch (err) {
+				reply.code(getMultipartErrorStatusCode(err));
+				reply.send();
+				return;
+			}
+
+			// フィールド名・値がサイズ制限を超えて切り詰められていた場合
+			const truncatedField = Object.values(multipartData.fields)
+				.flatMap(v => v == null ? [] : Array.isArray(v) ? v : [v])
+				.some(v => v.type === 'field' && (v.fieldnameTruncated || v.valueTruncated));
+			if (truncatedField) {
 				reply.code(413);
 				reply.send();
 				return;
@@ -228,24 +381,37 @@ export class ApiCallService implements OnApplicationShutdown {
 				return;
 			}
 
-			return await this.telemetryService.startSpan('API: ' + endpoint.name, () => this.authenticateService.authenticate(token).then(([user, app]) => {
-				const call = this.call(endpoint, user, app, fields, {
-					name: multipartData.filename,
-					path: path,
-				}, request).then((res) => {
-					this.send(reply, res);
-				}).catch((err: ApiError) => {
-					this.#sendApiError(reply, err);
-				});
+			const { signal, isClientDisconnected, cleanup: cleanupDisconnect } = this.#watchClientDisconnect(reply);
 
-				if (user) {
-					this.logIp(request, user);
-				}
+			try {
+				if (isClientDisconnected()) return;
 
-				return call;
-			}).catch(err => {
-				this.#sendAuthenticationError(reply, err);
-			}));
+				return await this.telemetryService.startSpan('API: ' + endpoint.name, () => this.authenticateService.authenticate(token).then(([user, app]) => {
+					if (isClientDisconnected()) return;
+
+					const call = this.call(endpoint, user, app, fields, {
+						name: multipartData.filename,
+						path: path,
+					}, request, signal).then((res) => {
+						if (isClientDisconnected()) return;
+						this.send(reply, res);
+					}).catch((err: unknown) => {
+						if (isClientDisconnected()) return;
+						this.#sendApiError(reply, err as ApiError);
+					});
+
+					if (user) {
+						this.logIp(request, user);
+					}
+
+					return call;
+				}).catch(err => {
+					if (isClientDisconnected()) return;
+					this.#sendAuthenticationError(reply, err);
+				}));
+			} finally {
+				cleanupDisconnect();
+			}
 		} finally {
 			cleanup();
 		}
@@ -277,22 +443,31 @@ export class ApiCallService implements OnApplicationShutdown {
 	private logIp(request: FastifyRequest, user: MiLocalUser) {
 		if (!this.meta.enableIpLogging) return;
 		const ip = request.ip;
-		const ips = this.userIpHistories.get(user.id);
-		if (ips == null || !ips.has(ip)) {
-			if (ips == null) {
-				this.userIpHistories.set(user.id, new Set([ip]));
-			} else {
-				ips.add(ip);
-			}
+		let ips = this.userIpHistories.get(user.id);
+		if (ips?.has(ip)) return;
 
-			try {
-				this.userIpsRepository.createQueryBuilder().insert().values({
-					createdAt: new Date(),
-					userId: user.id,
-					ip: ip,
-				}).orIgnore(true).execute();
-			} catch {
+		// 1時間ごとに全てクリアするが、その間もアクティブなユーザー数やIP数に比例して増え続けないよう上限を設ける。
+		// (userId, ip) のユニーク制約とorIgnoreにより記録内容は重複しない
+		if (ips == null) {
+			if (this.userIpHistories.size >= MAX_USER_IP_HISTORIES) {
+				const oldest = this.userIpHistories.keys().next();
+				if (!oldest.done) this.userIpHistories.delete(oldest.value);
 			}
+			ips = new Set();
+			this.userIpHistories.set(user.id, ips);
+		} else if (ips.size >= MAX_IPS_PER_USER) {
+			const oldest = ips.values().next();
+			if (!oldest.done) ips.delete(oldest.value);
+		}
+		ips.add(ip);
+
+		try {
+			this.userIpsRepository.createQueryBuilder().insert().values({
+				createdAt: new Date(),
+				userId: user.id,
+				ip: ip,
+			}).orIgnore(true).execute();
+		} catch {
 		}
 	}
 
@@ -307,6 +482,7 @@ export class ApiCallService implements OnApplicationShutdown {
 			path: string;
 		} | null,
 		request: FastifyRequest<{ Body: Record<string, unknown> | undefined, Querystring: Record<string, unknown> }>,
+		signal?: AbortSignal,
 	) {
 		const isSecure = user != null && token == null;
 
@@ -355,7 +531,7 @@ export class ApiCallService implements OnApplicationShutdown {
 			}
 		}
 
-		if (ep.meta.requireCredential || ep.meta.requireModerator || ep.meta.requireAdmin) {
+		if (ep.meta.requireCredential || ep.meta.requireModerator || ep.meta.requireAdmin || ep.meta.requireSubModerator) {
 			if (user == null) {
 				throw new ApiError({
 					message: 'Credential required.',
@@ -370,7 +546,7 @@ export class ApiCallService implements OnApplicationShutdown {
 					kind: 'permission',
 					id: 'a8c724b3-6e9c-4b46-b1a8-bc3ed6258370',
 				});
-			} else if (this.meta.approvalRequiredForSignup && user!.approved === false) {
+			} else if ((this.meta.approvalRequiredForSignup || user!.forcedSignupApproval) && user!.approved === false) {
 				throw new ApiError({
 					message: 'Your account is not approved yet.',
 					code: 'YOUR_ACCOUNT_NOT_APPROVED',
@@ -414,7 +590,7 @@ export class ApiCallService implements OnApplicationShutdown {
 		}
 
 		if (token && ((ep.meta.kind && !token.permission.some(p => p === ep.meta.kind))
-			|| (!ep.meta.kind && (ep.meta.requireCredential || ep.meta.requireModerator || ep.meta.requireAdmin)))) {
+			|| (!ep.meta.kind && (ep.meta.requireCredential || ep.meta.requireModerator || ep.meta.requireAdmin || ep.meta.requireSubModerator)))) {
 			throw new ApiError({
 				message: 'Your app does not have the necessary permissions to use this endpoint.',
 				code: 'PERMISSION_DENIED',
@@ -423,17 +599,21 @@ export class ApiCallService implements OnApplicationShutdown {
 			});
 		}
 
-		if ((ep.meta.requireModerator || ep.meta.requireAdmin ) && (this.meta.rootUserId !== user!.id)) {
-			const myRoles = await this.roleService.getUserRoles(user!.id);
-			if (ep.meta.requireModerator && !myRoles.some(r => r.permissionGroup === 'MainModerator' || r.permissionGroup === 'Admin')) {
+		if (ep.meta.requireModerator || ep.meta.requireAdmin || ep.meta.requireSubModerator) {
+			const moderationTier = await this.roleService.getModerationTier(user ?? null);
+			// 階級: Admin > MainModerator > Moderator
+			// - requireSubModerator: Moderator / MainModerator / Admin ロールいずれかが必要
+			// - requireModerator:    MainModerator / Admin ロールいずれかが必要
+			// - requireAdmin:        Admin ロールが必要
+			if (ep.meta.requireSubModerator && !satisfiesModerationRequirement(moderationTier, 'subModeratorOrAbove')) {
 				throw new ApiError({
-					message: 'You are not assigned to a emoji moderator role.',
+					message: 'You are not assigned to a moderator role.',
 					code: 'ROLE_PERMISSION_DENIED',
 					kind: 'permission',
-					id: '',
+					id: 'a1c2f4b8-6e5d-4a3b-9c8d-7e6f5a4b3c2d',
 				});
 			}
-			if (ep.meta.requireModerator && !myRoles.some(r => r.permissionGroup === 'MainModerator' || r.permissionGroup === 'Admin')) {
+			if (ep.meta.requireModerator && !satisfiesModerationRequirement(moderationTier, 'mainModeratorOrAbove')) {
 				throw new ApiError({
 					message: 'You are not assigned to a main moderator role.',
 					code: 'ROLE_PERMISSION_DENIED',
@@ -441,7 +621,7 @@ export class ApiCallService implements OnApplicationShutdown {
 					id: 'd33d5333-db36-423d-a8f9-1a2b9549da41',
 				});
 			}
-			if (ep.meta.requireAdmin && !myRoles.some(r => r.permissionGroup === 'Admin')) {
+			if (ep.meta.requireAdmin && !satisfiesModerationRequirement(moderationTier, 'administrator')) {
 				throw new ApiError({
 					message: 'You are not assigned to an administrator role.',
 					code: 'ROLE_PERMISSION_DENIED',
@@ -451,10 +631,14 @@ export class ApiCallService implements OnApplicationShutdown {
 			}
 		}
 
-		if (ep.meta.requiredRolePolicy != null && (this.meta.rootUserId !== user!.id)) {
-			const myRoles = await this.roleService.getUserRoles(user!.id);
-			const policies = await this.roleService.getUserPolicies(user!.id);
-			if (!policies[ep.meta.requiredRolePolicy] && !myRoles.some(r => r.isAdministrator)) {
+		// 未ログイン時は既定ポリシーで判定 (upstream 2026.10.1 に追従。tempura の匿名ガード ff0e9ca2b は upstream の修正で不要になったため撤廃)
+		if (ep.meta.requiredRolePolicy != null && (user == null || this.meta.rootUserId !== user.id)) {
+			const policies = await this.roleService.getUserPolicies(user?.id ?? null);
+			const moderationTier = await this.roleService.getModerationTier(user ?? null);
+			const requiredRolePolicies = typeof ep.meta.requiredRolePolicy === 'string'
+				? [ep.meta.requiredRolePolicy]
+				: ep.meta.requiredRolePolicy;
+			if (requiredRolePolicies.some(requiredRolePolicy => !canUseRolePolicy(policies[requiredRolePolicy], moderationTier))) {
 				throw new ApiError({
 					message: 'You are not assigned to a required role.',
 					code: 'ROLE_PERMISSION_DENIED',
@@ -465,7 +649,7 @@ export class ApiCallService implements OnApplicationShutdown {
 		}
 
 		if (token && ((ep.meta.kind && !token.permission.some(p => p === ep.meta.kind))
-			|| (!ep.meta.kind && (ep.meta.requireCredential || ep.meta.requireModerator || ep.meta.requireAdmin)))) {
+			|| (!ep.meta.kind && (ep.meta.requireCredential || ep.meta.requireModerator || ep.meta.requireAdmin || ep.meta.requireSubModerator)))) {
 			throw new ApiError({
 				message: 'Your app does not have the necessary permissions to use this endpoint.',
 				code: 'PERMISSION_DENIED',
@@ -495,10 +679,19 @@ export class ApiCallService implements OnApplicationShutdown {
 			}
 		}
 
+		if (signal?.aborted) {
+			return;
+		}
+
 		// The API span starts in handleRequest/handleMultipartRequest so it also covers
 		// authentication, rate limiting, and parameter validation.
-		return await ep.exec(data, user, token, file, request.ip, request.headers)
-			.catch((err: Error) => this.#onExecError(ep, data, err, user?.id));
+		return await ep.exec(data, user, token, file, request.ip, request.headers, signal)
+			.catch((err: Error) => {
+				if (signal?.aborted && isAbortError(err, signal)) {
+					throw err;
+				}
+				this.#onExecError(ep, data, err, user?.id);
+			});
 	}
 
 	@bindThis

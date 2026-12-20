@@ -11,6 +11,8 @@ import {
 import { MiAbuseReportNotificationRecipient } from '@/models/AbuseReportNotificationRecipient.js';
 import { MiAbuseUserReport } from '@/models/AbuseUserReport.js';
 import { MiLlmModerationQueue } from '@/models/LlmModerationQueue.js';
+import { MiLlmUsageDaily } from '@/models/LlmUsageDaily.js';
+import { MiLlmJob } from '@/models/LlmJob.js';
 import { MiAccessToken } from '@/models/AccessToken.js';
 import { MiAd } from '@/models/Ad.js';
 import { MiAnnouncement } from '@/models/Announcement.js';
@@ -53,6 +55,8 @@ import { MiModerationLog } from '@/models/ModerationLog.js';
 import { MiMultipartUpload } from '@/models/MultipartUpload.js';
 import { MiMuting } from '@/models/Muting.js';
 import { MiNote } from '@/models/Note.js';
+import { MiNotificationRecord } from '@/models/NotificationRecord.js';
+import { MiNotificationFlush } from '@/models/NotificationFlush.js';
 import { MiNoteDraft } from '@/models/NoteDraft.js';
 import { MiNoteFavorite } from '@/models/NoteFavorite.js';
 import { MiNoteReaction } from '@/models/NoteReaction.js';
@@ -81,6 +85,8 @@ import { MiSystemWebhook } from '@/models/SystemWebhook.js';
 import { MiUsedUsername } from '@/models/UsedUsername.js';
 import { MiUser } from '@/models/User.js';
 import { MiUserIp } from '@/models/UserIp.js';
+import { MiUserLoginContext } from '@/models/UserLoginContext.js';
+import { MiSignupIpLog } from '@/models/SignupIpLog.js';
 import { MiUserKeypair } from '@/models/UserKeypair.js';
 import { MiUserList } from '@/models/UserList.js';
 import { MiUserListFavorite } from '@/models/UserListFavorite.js';
@@ -100,7 +106,31 @@ export interface MiRepository<T extends ObjectLiteral> {
 
 export const miRepository = {
 	async insertOne(entity, findOptions?) {
-		return await this.insert(entity).then(x => this.findOneOrFail({ where: x.identifiers[0], ...findOptions }));
+		const x = await this.insert(entity);
+		const options = { where: x.identifiers[0], ...findOptions };
+		if (this.queryRunner || this.manager.queryRunner) {
+			return await this.findOneOrFail(options);
+		}
+
+		// A replica may not have received the inserted row yet.
+		const runner = this.manager.dataSource.createQueryRunner('master');
+		let readFailed = false;
+		try {
+			return await runner.manager.getRepository(this.target).findOneOrFail(options);
+		} catch (error) {
+			readFailed = true;
+			throw error;
+		} finally {
+			if (readFailed) {
+				try {
+					await runner.release();
+				} catch {
+					// Preserve the original read error.
+				}
+			} else {
+				await runner.release();
+			}
+		}
 	},
 } satisfies MiRepository<ObjectLiteral>;
 
@@ -108,6 +138,8 @@ export {
 	MiAbuseUserReport,
 	MiAbuseReportNotificationRecipient,
 	MiLlmModerationQueue,
+	MiLlmUsageDaily,
+	MiLlmJob,
 	MiAccessToken,
 	MiAd,
 	MiAnnouncement,
@@ -144,6 +176,8 @@ export {
 	MiQuoteMuting,
 	MiAvatarDecorationMuting,
 	MiNote,
+	MiNotificationRecord,
+	MiNotificationFlush,
 	MiNoteDraft,
 	MiNoteFavorite,
 	MiNoteReaction,
@@ -164,6 +198,8 @@ export {
 	MiUsedUsername,
 	MiUser,
 	MiUserIp,
+	MiUserLoginContext,
+	MiSignupIpLog,
 	MiUserKeypair,
 	MiUserList,
 	MiUserListFavorite,
@@ -196,6 +232,8 @@ export type AbuseReportNotificationRecipientRepository =
 	Repository<MiAbuseReportNotificationRecipient>
 	& MiRepository<MiAbuseReportNotificationRecipient>;
 export type LlmModerationQueueRepository = Repository<MiLlmModerationQueue> & MiRepository<MiLlmModerationQueue>;
+export type LlmUsageDailyRepository = Repository<MiLlmUsageDaily> & MiRepository<MiLlmUsageDaily>;
+export type LlmJobsRepository = Repository<MiLlmJob> & MiRepository<MiLlmJob>;
 export type AccessTokensRepository = Repository<MiAccessToken> & MiRepository<MiAccessToken>;
 export type AdsRepository = Repository<MiAd> & MiRepository<MiAd>;
 export type AnnouncementsRepository = Repository<MiAnnouncement> & MiRepository<MiAnnouncement>;
@@ -232,6 +270,7 @@ export type RenoteMutingsRepository = Repository<MiRenoteMuting> & MiRepository<
 export type QuoteMutingsRepository = Repository<MiQuoteMuting> & MiRepository<MiQuoteMuting>;
 export type AvatarDecorationMutingsRepository = Repository<MiAvatarDecorationMuting> & MiRepository<MiAvatarDecorationMuting>;
 export type NotesRepository = Repository<MiNote> & MiRepository<MiNote>;
+export type NotificationRecordsRepository = Repository<MiNotificationRecord> & MiRepository<MiNotificationRecord>;
 export type NoteDraftsRepository = Repository<MiNoteDraft> & MiRepository<MiNoteDraft>;
 export type NoteFavoritesRepository = Repository<MiNoteFavorite> & MiRepository<MiNoteFavorite>;
 export type NoteReactionsRepository = Repository<MiNoteReaction> & MiRepository<MiNoteReaction>;
@@ -252,6 +291,8 @@ export type SystemAccountsRepository = Repository<MiSystemAccount> & MiRepositor
 export type UsedUsernamesRepository = Repository<MiUsedUsername> & MiRepository<MiUsedUsername>;
 export type UsersRepository = Repository<MiUser> & MiRepository<MiUser>;
 export type UserIpsRepository = Repository<MiUserIp> & MiRepository<MiUserIp>;
+export type UserLoginContextsRepository = Repository<MiUserLoginContext> & MiRepository<MiUserLoginContext>;
+export type SignupIpLogsRepository = Repository<MiSignupIpLog> & MiRepository<MiSignupIpLog>;
 export type UserKeypairsRepository = Repository<MiUserKeypair> & MiRepository<MiUserKeypair>;
 export type UserListsRepository = Repository<MiUserList> & MiRepository<MiUserList>;
 export type UserListFavoritesRepository = Repository<MiUserListFavorite> & MiRepository<MiUserListFavorite>;

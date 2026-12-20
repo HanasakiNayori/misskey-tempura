@@ -11,13 +11,22 @@ import { RoleService } from '@/core/RoleService.js';
 import { RoleEntityService } from '@/core/entities/RoleEntityService.js';
 import { IdService } from '@/core/IdService.js';
 import { notificationRecieveConfig } from '@/models/json-schema/user.js';
+import { ApiError } from '../../error.js';
 
 export const meta = {
 	tags: ['admin'],
 
 	requireCredential: true,
-	requireModerator: true,
+	requireSubModerator: true,
 	kind: 'read:admin:show-user',
+
+	errors: {
+		accessDenied: {
+			message: 'Only administrators can see info of administrators.',
+			code: 'ACCESS_DENIED',
+			id: 'd5098464-0e64-4331-ad35-61c1731d83bb',
+		},
+	},
 
 	res: {
 		type: 'object',
@@ -165,6 +174,11 @@ export const meta = {
 				type: 'boolean',
 				optional: false, nullable: false,
 			},
+			suspiciousLoginDetectedAt: {
+				type: 'string',
+				format: 'date-time',
+				optional: false, nullable: true,
+			},
 			isHibernated: {
 				type: 'boolean',
 				optional: false, nullable: false,
@@ -269,17 +283,23 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			const isSilenced = !(await this.roleService.getUserPolicies(user.id)).canPublicNote;
 
 			const _me = await this.usersRepository.findOneByOrFail({ id: me.id });
-			if (!await this.roleService.isAdministrator(_me) && await this.roleService.isAdministrator(user)) {
-				throw new Error('cannot show info of admin');
+			if (!await this.roleService.canOperateOnModerationTarget(_me, user, 'inspectUser')) {
+				throw new ApiError(meta.errors.accessDenied);
 			}
 
-			const signins = await this.signinsRepository.findBy({ userId: user.id });
+			// ログイン IP 履歴とメールアドレスはメインモデレーター以上だけに返す。
+			// admin/get-user-ips やログインリスク記録はメインモデレーター以上向けなので、
+			// 通報対応用のサブモデレーターに同じ情報を出さない
+			const actorIsMainModeratorOrAbove = await this.roleService.isModerator(me);
+			const signins = actorIsMainModeratorOrAbove
+				? await this.signinsRepository.findBy({ userId: user.id })
+				: [];
 
 			const roleAssigns = await this.roleService.getUserAssigns(user.id);
 			const roles = await this.roleService.getUserRoles(user.id);
 
 			return {
-				email: profile.email,
+				email: actorIsMainModeratorOrAbove ? profile.email : null,
 				emailVerified: profile.emailVerified,
 				followedMessage: profile.followedMessage,
 				approved: user.approved,
@@ -305,6 +325,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				isModerator: isModerator,
 				isSilenced: isSilenced,
 				isSuspended: user.isSuspended,
+				suspiciousLoginDetectedAt: user.suspiciousLoginDetectedAt ? user.suspiciousLoginDetectedAt.toISOString() : null,
 				isHibernated: user.isHibernated,
 				lastActiveDate: user.lastActiveDate ? user.lastActiveDate.toISOString() : null,
 				moderationNote: profile.moderationNote ?? '',

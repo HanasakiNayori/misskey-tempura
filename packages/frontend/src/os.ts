@@ -75,10 +75,10 @@ export const apiWithDialog = (<E extends keyof Misskey.Endpoints>(
 		} else if (err.code === 'INVALID_PARAM') {
 			title = i18n.ts.invalidParamError;
 			text = i18n.ts.invalidParamErrorDescription;
-		} else if (err.code === 'ROLE_PERMISSION_DENIED') {
+		} else if (err.code === 'ROLE_PERMISSION_DENIED' || err.code === 'CANNOT_USE_MAKE_PRIVATE') {
 			title = i18n.ts.permissionDeniedError;
 			text = i18n.ts.permissionDeniedErrorDescription;
-		} else if (err.code.startsWith('TOO_MANY')) { // TODO: バックエンドに kind: client/contentsLimitExceeded みたいな感じで送るように統一してもらってそれで判定する
+		} else if (err.code.startsWith('TOO_MANY')) {
 			title = i18n.ts.youCannotCreateAnymore;
 			text = `${i18n.ts.error}: ${err.id}`;
 		} else if (err.message.startsWith('Unexpected token')) {
@@ -251,10 +251,11 @@ export function pageWindow(path: string) {
 	});
 }
 
-export function toast(message: string, options?: { duration?: number }) {
+export function toast(message: string, options?: { duration?: number; type?: 'default' | 'warning' }) {
 	const { dispose } = popup(MkToast, {
 		message,
 		duration: options?.duration, // 互換性のために number として定義されているが、省略可能
+		type: options?.type,
 	}, {
 		closed: () => dispose(),
 	});
@@ -553,7 +554,7 @@ export function form<F extends Form>(title: string, f: F): Promise<{ canceled: t
 	});
 }
 
-export async function selectUser(opts: { includeSelf?: boolean; localOnly?: boolean; } = {}): Promise<Misskey.entities.UserDetailed> {
+export async function selectUser(opts: { includeSelf?: boolean; localOnly?: boolean; } = {}): Promise<Misskey.entities.UserLite> {
 	return new Promise(resolve => {
 		const { dispose } = popup(defineAsyncComponent(() => import('@/components/MkUserSelectDialog.vue')), {
 			includeSelf: opts.includeSelf,

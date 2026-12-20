@@ -18,7 +18,7 @@ import { isUserRelated } from '@/misc/is-user-related.js';
 import { isQuote, isRenote } from '@/misc/is-renote.js';
 import { CacheService } from '@/core/CacheService.js';
 import { isReply } from '@/misc/is-reply.js';
-import { isInstanceMuted } from '@/misc/is-instance-muted.js';
+import { isInstanceBlocked, isInstanceMuted } from '@/misc/is-instance-muted.js';
 import { ChannelMutingService } from '@/core/ChannelMutingService.js';
 import { isChannelRelated } from '@/misc/is-channel-related.js';
 
@@ -116,22 +116,25 @@ export class FanoutTimelineEndpointService {
 					userIdsWhoMeMutingRenotes,
 					userIdsWhoMeMutingQuotes,
 					userIdsWhoBlockingMe,
-					userMutedInstances,
+					userProfile,
 					userMutedChannels,
 				] = await Promise.all([
 					this.cacheService.userMutingsCache.fetch(ps.me.id),
 					this.cacheService.renoteMutingsCache.fetch(ps.me.id),
 					this.cacheService.quoteMutingsCache.fetch(ps.me.id),
 					this.cacheService.userBlockedCache.fetch(ps.me.id),
-					this.cacheService.userProfileCache.fetch(me.id).then(p => new Set(p.mutedInstances)),
+					this.cacheService.userProfileCache.fetch(me.id),
 					this.channelMutingService.mutingChannelsCache.fetch(me.id),
 				]);
+				const userMutedInstances = new Set(userProfile.mutedInstances);
+				const userBlockedInstances = new Set(userProfile.blockedInstances ?? []);
 
 				const parentFilter = filter;
 				filter = (note) => {
 					if (isUserRelated(note, userIdsWhoBlockingMe, ps.ignoreAuthorFromBlock)) return false;
 					if (isUserRelated(note.renote, userIdsWhoBlockingMe, ps.ignoreAuthorFromBlock)) return false;
 					if (isInstanceMuted(note, userMutedInstances)) return false;
+					if (isInstanceBlocked(note, userBlockedInstances)) return false;
 					if (isChannelRelated(note, userMutedChannels, ps.ignoreAuthorChannelFromMute)) return false;
 
 					if (isRenote(note)) {
@@ -141,6 +144,9 @@ export class FanoutTimelineEndpointService {
 							if (!ps.ignoreAuthorFromMute && userIdsWhoMeMutingQuotes.has(note.userId)) return false;
 						} else {
 							// リノート
+							// リノートした人自身がミュートされている場合も非表示にする
+							// (ストリーミング側 Channel.isNoteMutedOrBlocked と同じ判定)
+							if (isUserRelated(note, userIdsWhoMeMuting, ps.ignoreAuthorFromMute)) return false;
 							if (isUserRelated(note.renote, userIdsWhoMeMuting, ps.ignoreAuthorFromMute)) return false;
 							if (!ps.ignoreAuthorFromMute && userIdsWhoMeMutingRenotes.has(note.userId)) return false;
 						}
@@ -161,6 +167,18 @@ export class FanoutTimelineEndpointService {
 					}
 					if (note.userId !== note.renoteUserId && this.utilityService.isBlockedHost(this.meta.blockedHosts, note.renoteUserHost)) return false;
 					if (note.userId !== note.replyUserId && this.utilityService.isBlockedHost(this.meta.blockedHosts, note.replyUserHost)) return false;
+
+					return parentFilter(note);
+				};
+			}
+
+			if (ps.me == null && this.meta.ugcVisibilityForVisitor !== 'all') {
+				// ugcVisibilityForVisitor: anonymous visitors must not receive UGC the
+				// instance lockdown denies them (same behavior as notes/show.ts)
+				const parentFilter = filter;
+				filter = (note) => {
+					if (this.meta.ugcVisibilityForVisitor === 'none') return false;
+					if (this.meta.ugcVisibilityForVisitor === 'local' && note.userHost != null) return false;
 
 					return parentFilter(note);
 				};

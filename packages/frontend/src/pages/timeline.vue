@@ -9,16 +9,18 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<MkTip v-if="isBasicTimeline(src)" :k="`tl.${src}`" style="margin-bottom: var(--MI-margin);">
 			{{ i18n.ts._timelineDescription[src] }}
 		</MkTip>
+		<MkAnnualRecapBanner v-if="$i && isBasicTimeline(src)" :accountId="$i.id"/>
 		<MkPostForm v-if="prefer.r.showFixedPostForm.value" :class="$style.postForm" class="_panel" fixed style="margin-bottom: var(--MI-margin);"/>
 		<MkStreamingNotesTimeline
 			ref="tlComponent"
-			:key="src + withRenotes + withReplies + onlyFiles + withSensitive"
+			:key="src + withRenotes + withReplies + onlyFiles + withSensitive + JSON.stringify(currentCustomTimeline)"
 			:class="$style.tl"
-			:src="(src.split(':')[0] as (BasicTimelineType | 'list'))"
-			:list="src.split(':')[1]"
+			:src="(src.split(':')[0] as (BasicTimelineType | 'list' | 'custom'))"
+			:list="src.startsWith('list:') ? src.split(':')[1] : undefined"
+			:customTimeline="currentCustomTimeline"
 			:withRenotes="withRenotes"
 			:withReplies="withReplies"
-			:withSensitive="withSensitive"
+			:withSensitive="currentWithSensitive"
 			:onlyFiles="onlyFiles"
 			:sound="true"
 		/>
@@ -29,9 +31,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 <script lang="ts" setup>
 import { computed, watch, provide, useTemplateRef, ref, onMounted, onActivated } from 'vue';
 import type { Tab } from '@/components/global/MkPageHeader.tabs.vue';
-import type { BasicTimelineType } from '@/timelines.js';
+import type { BasicTimelineType, CustomTimeline } from '@/timelines.js';
 import type { PageHeaderItem } from '@/types/page-header.js';
 import type { MenuItem } from '@/types/menu.js';
+import MkAnnualRecapBanner from '@/pages/timeline/annual-recap-banner.vue';
 import MkStreamingNotesTimeline from '@/components/MkStreamingNotesTimeline.vue';
 import MkPostForm from '@/components/MkPostForm.vue';
 import * as os from '@/os.js';
@@ -43,12 +46,19 @@ import { antennasCache, userListsCache, favoritedChannelsCache } from '@/cache.j
 import { deviceKind } from '@/utility/device-kind.js';
 import { deepMerge } from '@/utility/merge.js';
 import { miLocalStorage } from '@/local-storage.js';
-import { availableBasicTimelines, hasWithReplies, isAvailableBasicTimeline, isBasicTimeline, basicTimelineIconClass } from '@/timelines.js';
+import { availableBasicTimelines, hasWithReplies, isAvailableBasicTimeline, isBasicTimeline, basicTimelineIconClass, normalizeCustomTimeline } from '@/timelines.js';
 import { prefer } from '@/preferences.js';
 
 const tlComponent = useTemplateRef('tlComponent');
 
-type TimelinePageSrc = BasicTimelineType | `list:${string}`;
+const customTimelines = prefer.model('customTimelines');
+const currentCustomTimeline = computed(() => {
+	if (!src.value.startsWith('custom:')) return undefined;
+	const timeline = customTimelines.value.find(x => x.id === src.value.slice('custom:'.length));
+	return timeline == null ? undefined : normalizeCustomTimeline(timeline);
+});
+
+type TimelinePageSrc = BasicTimelineType | `list:${string}` | `custom:${string}`;
 
 const srcWhenNotSignin = ref<'local' | 'global'>(isAvailableBasicTimeline('local') ? 'local' : 'global');
 const src = computed<TimelinePageSrc>({
@@ -102,6 +112,17 @@ watch([withReplies, onlyFiles], ([withRepliesTo, onlyFilesTo]) => {
 const withSensitive = computed<boolean>({
 	get: () => store.r.tl.value.filter.withSensitive,
 	set: (x) => saveTlFilter('withSensitive', x),
+});
+
+const currentWithSensitive = computed<boolean>({
+	get: () => currentCustomTimeline.value?.withSensitive ?? withSensitive.value,
+	set: (x) => {
+		if (currentCustomTimeline.value != null) {
+			saveCustomTimeline({ ...currentCustomTimeline.value, withSensitive: x });
+		} else {
+			withSensitive.value = x;
+		}
+	},
 });
 
 const showFixedPostForm = prefer.model('showFixedPostForm');
@@ -170,6 +191,28 @@ async function chooseChannel(ev: PointerEvent): Promise<void> {
 	os.popupMenu(items.filter(i => i != null), ev.currentTarget ?? ev.target);
 }
 
+function saveCustomTimeline(timeline: CustomTimeline) {
+	const next = [...customTimelines.value];
+	const index = next.findIndex(x => x.id === timeline.id);
+	if (index === -1) next.push(timeline);
+	else next[index] = timeline;
+	customTimelines.value = next;
+	src.value = `custom:${timeline.id}`;
+}
+
+function deleteCustomTimeline(timeline: CustomTimeline) {
+	customTimelines.value = customTimelines.value.filter(x => x.id !== timeline.id);
+	if (src.value === `custom:${timeline.id}`) src.value = availableBasicTimelines()[0];
+}
+
+async function openCustomTimelineEditor(timeline?: CustomTimeline) {
+	const { dispose } = await os.popupAsyncWithDialog(import('@/components/MkCustomTimelineEditorDialog.vue').then(x => x.default), { timeline }, {
+		saved: saveCustomTimeline,
+		deleted: deleteCustomTimeline,
+		closed: () => dispose(),
+	});
+}
+
 function saveSrc(newSrc: TimelinePageSrc): void {
 	const out = deepMerge({ src: newSrc }, store.s.tl);
 
@@ -211,12 +254,24 @@ const headerActions = computed<PageHeaderItem[]>(() => {
 		handler: (ev) => {
 			const menuItems: MenuItem[] = [];
 
-			menuItems.push({
-				type: 'switch',
-				icon: 'ti ti-repeat',
-				text: i18n.ts.showRenotes,
-				ref: withRenotes,
-			});
+			if (currentCustomTimeline.value != null) {
+				menuItems.push({
+					icon: 'ti ti-pencil',
+					text: i18n.ts._customTimeline.edit,
+					action: () => openCustomTimelineEditor(currentCustomTimeline.value),
+				}, {
+					type: 'divider',
+				});
+			}
+
+			if (currentCustomTimeline.value == null) {
+				menuItems.push({
+					type: 'switch',
+					icon: 'ti ti-repeat',
+					text: i18n.ts.showRenotes,
+					ref: withRenotes,
+				});
+			}
 
 			if (isBasicTimeline(src.value) && hasWithReplies(src.value)) {
 				menuItems.push({
@@ -232,14 +287,20 @@ const headerActions = computed<PageHeaderItem[]>(() => {
 				type: 'switch',
 				icon: 'ti ti-eye-exclamation',
 				text: i18n.ts.withSensitive,
-				ref: withSensitive,
-			}, {
-				type: 'switch',
-				icon: 'ti ti-photo',
-				text: i18n.ts.fileAttachedOnly,
-				ref: onlyFiles,
-				disabled: isBasicTimeline(src.value) && hasWithReplies(src.value) ? withReplies : false,
-			}, {
+				ref: currentWithSensitive,
+			});
+
+			if (currentCustomTimeline.value == null) {
+				menuItems.push({
+					type: 'switch',
+					icon: 'ti ti-photo',
+					text: i18n.ts.fileAttachedOnly,
+					ref: onlyFiles,
+					disabled: isBasicTimeline(src.value) && hasWithReplies(src.value) ? withReplies : false,
+				});
+			}
+
+			menuItems.push({
 				type: 'divider',
 			}, {
 				type: 'switch',
@@ -292,6 +353,14 @@ const headerTabs = computed(() => {
 		})));
 	}
 
+	// カスタムタイムラインのタブを追加
+	tabs.push(...customTimelines.value.map(timeline => ({
+		key: `custom:${timeline.id}`,
+		title: timeline.name,
+		icon: 'ti ti-adjustments',
+		iconOnly: true,
+	})));
+
 	// 基本タイムラインのタブを追加
 	tabs.push(...availableBasicTimelines().map(tl => ({
 		key: tl,
@@ -299,6 +368,15 @@ const headerTabs = computed(() => {
 		icon: basicTimelineIconClass(tl),
 		iconOnly: true,
 	})));
+
+	tabs.push({
+		key: 'customTimelineAdd',
+		icon: 'ti ti-plus',
+		title: i18n.ts._customTimeline.add,
+		iconOnly: true,
+		selectable: false,
+		onClick: (ev) => openCustomTimelineEditor(),
+	});
 
 	if (isTabVisible('lists')) {
 		tabs.push({

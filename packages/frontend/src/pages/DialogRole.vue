@@ -1,14 +1,14 @@
-/*
+<!--
  * SPDX-FileCopyrightText: lqvp
  * SPDX-License-Identifier: AGPL-3.0-only
- */
+-->
 
 <template>
-	<button v-adaptive-bg tabindex="-1" class="_panel" :class="$style.root" :style="{ '--color': role.color }" @click="roleAction">
+	<button v-adaptive-bg type="button" class="_panel" :class="$style.root" :style="{ '--color': role.color ?? undefined }" @click="roleAction">
 		<div :class="$style.title">
 			<span :class="$style.icon">
 				<template v-if="role.iconUrl">
-					<img :class="$style.badge" :src="role.iconUrl"/>
+					<img :class="$style.badge" :src="getProxiedImageUrl(role.iconUrl, 'preview')"/>
 				</template>
 			</span>
 			<span :class="$style.name">{{ role.name }}</span>
@@ -18,20 +18,31 @@
 
 <script lang="ts" setup>
 import { defineAsyncComponent } from 'vue';
+import type * as Misskey from 'misskey-js';
 import * as os from '@/os';
 import { i18n } from '@/i18n';
+import { getProxiedImageUrl } from '@/utility/media-proxy.js';
 
 const props = defineProps<{
-	role: {
-		id: string,
-		name: string,
-		description: string,
-		iconUrl: string,
-		color: string,
-		isOwner: boolean,
-	},
+	role: Misskey.entities.Role,
 	isAssigned: boolean,
 }>();
+
+const emit = defineEmits<{
+	(ev: 'changed'): void,
+}>();
+
+function openEditor() {
+	const { dispose } = os.popup(defineAsyncComponent(() => import('./role-add-dialog.vue')), {
+		role: props.role,
+	}, {
+		done: () => {
+			emit('changed');
+			dispose();
+		},
+		closed: () => dispose(),
+	});
+}
 
 function roleAction(ev: PointerEvent) {
 	os.popupMenu([{
@@ -51,6 +62,7 @@ function roleAction(ev: PointerEvent) {
 			await os.apiWithDialog('roles/unassign', {
 				roleId: props.role.id,
 			});
+			emit('changed');
 		},
 	} : {
 		text: i18n.ts.assign,
@@ -59,17 +71,14 @@ function roleAction(ev: PointerEvent) {
 			await os.apiWithDialog('roles/assign', {
 				roleId: props.role.id,
 			});
+			emit('changed');
 		},
 	}),
 	...(props.role.isOwner ? [{
 		text: i18n.ts.edit,
 		icon: 'ti ti-edit',
-			action: () => {
-				os.popup(defineAsyncComponent(() => import('./role-add-dialog.vue')), {
-					role: props.role,
-				}, {});
-			},
-		}] : [])], ev.currentTarget ?? ev.target);
+		action: openEditor,
+	}] : [])], ev.currentTarget ?? ev.target);
 }
 </script>
 

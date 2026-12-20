@@ -17,8 +17,6 @@ SPDX-License-Identifier: AGPL-3.0-only
 					<img src="/client-assets/reversi/logo.png" style="display: block; max-width: 100%; max-height: 200px; margin: auto;"/>
 				</MkA>
 			</div>
-			<div class="_panel" :class="$style.link">
-			</div>
 		</div>
 	</div>
 </PageWithHeader>

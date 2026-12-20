@@ -10,8 +10,7 @@ import ms from 'ms';
 import sharp from 'sharp';
 import { In, IsNull } from 'typeorm';
 import fastifyStatic from '@fastify/static';
-import fastifyProxy from '@fastify/http-proxy';
-import vary from 'vary';
+import { vary } from 'vary';
 import type { Config } from '@/config.js';
 import { DI } from '@/di-symbols.js';
 import * as Acct from '@/misc/acct.js';
@@ -42,12 +41,15 @@ import { FlashEntityService } from '@/core/entities/FlashEntityService.js';
 import { ReversiGameEntityService } from '@/core/entities/ReversiGameEntityService.js';
 import { AnnouncementEntityService } from '@/core/entities/AnnouncementEntityService.js';
 import { escapeValue } from '@/misc/prelude/xml.js';
+import { isNoteVisibleToAnonymousVisitor } from '@/misc/visitor-note-visibility.js';
+import { IdService } from '@/core/IdService.js';
 import { FeedService } from './FeedService.js';
 import { UrlPreviewService } from './UrlPreviewService.js';
 import { ClientLoggerService } from './ClientLoggerService.js';
 import { HtmlTemplateService } from './HtmlTemplateService.js';
 
 import { BasePage } from './views/base.js';
+import { htmlToPlainText } from '@/misc/html-to-plain-text.js';
 import { UserPage } from './views/user.js';
 import { NotePage } from './views/note.js';
 import { PagePage } from './views/page.js';
@@ -128,6 +130,7 @@ export class ClientServerService {
 		private feedService: FeedService,
 		private htmlTemplateService: HtmlTemplateService,
 		private clientLoggerService: ClientLoggerService,
+		private idService: IdService,
 	) {
 		//this.createServer = this.createServer.bind(this);
 		const backendRootdir = resolve(this.config.rootDir, 'packages/backend');
@@ -200,7 +203,11 @@ export class ClientServerService {
 		};
 
 		reply.header('Cache-Control', 'max-age=300');
-		return (manifest);
+		return ({
+			// start_url 上書き利用時も既存PWAのIDを維持するため、override適用後の値を使う
+			'id': manifest.start_url,
+			...manifest,
+		});
 	}
 
 	@bindThis
@@ -235,7 +242,9 @@ export class ClientServerService {
 				done();
 			});
 		} else {
-			console.log('[ClientServerService] Proxying to Vite dev server.');
+			this.clientLoggerService.logger.info('[ClientServerService] Proxying to Vite dev server.');
+			const fastifyProxy = import('@fastify/http-proxy');
+
 			const urlOriginWithoutPort = configUrl.origin.replace(/:\d+$/, '');
 
 			const port = (process.env.VITE_PORT ?? '5173');
@@ -443,7 +452,7 @@ export class ClientServerService {
 			return await HtmlTemplateService.replyHtml(reply, BasePage({
 				img: this.meta.bannerUrl ?? undefined,
 				title: this.meta.name ?? 'Misskey',
-				desc: this.meta.description ?? undefined,
+				desc: this.meta.description == null ? undefined : htmlToPlainText(this.meta.description),
 				...(await this.htmlTemplateService.getCommonData()),
 				...data,
 			}));
@@ -461,7 +470,11 @@ export class ClientServerService {
 				requireSigninToViewContents: false,
 			});
 
-			if (!user) return null;
+			if (user == null) return null;
+
+			if (this.meta.ugcVisibilityForVisitor === 'none' || (this.meta.ugcVisibilityForVisitor === 'local' && user.host != null)) {
+				return null;
+			}
 
 			const profile = await this.userProfilesRepository.findOneByOrFail({ userId: user.id });
 			const feed = await this.feedService.packFeed(user);
@@ -628,15 +641,20 @@ export class ClientServerService {
 				},
 			});
 
+			const profile = note ? await this.userProfilesRepository.findOneBy({ userId: note.userId }) : null;
+
+			// SSR/OGP も匿名アクセスの経路なので、REST/feed と同じ非公開設定を適用する
 			if (
 				note &&
-				!note.user!.requireSigninToViewContents &&
-				(this.meta.ugcVisibilityForVisitor === 'all' ||
-					(this.meta.ugcVisibilityForVisitor === 'local' && note.userHost == null)
-				)
+				profile != null &&
+				isNoteVisibleToAnonymousVisitor({
+					note: { visibility: note.visibility, localOnly: note.localOnly, createdAt: this.idService.parse(note.id).date },
+					author: note.user!,
+					profile,
+					ugcVisibilityForVisitor: this.meta.ugcVisibilityForVisitor,
+				})
 			) {
 				const _note = await this.noteEntityService.pack(note);
-				const profile = await this.userProfilesRepository.findOneByOrFail({ userId: note.userId });
 				reply.header('Cache-Control', 'public, max-age=15');
 				if (profile.preventAiLearning) {
 					reply.header('X-Robots-Tag', 'noimageai');
@@ -656,6 +674,16 @@ export class ClientServerService {
 		});
 
 		// Page
+		// SSR/OGP は常に匿名の取得なので、API と同じ訪問者ポリシーをここで適用する。
+		// これをしないと HTML のメタタグ経由で設定済みの非公開情報が読めてしまう
+		const hiddenFromVisitor = (author: { host: string | null; requireSigninToViewContents: boolean } | null): boolean => {
+			if (this.meta.ugcVisibilityForVisitor === 'none') return true;
+			if (author == null) return false;
+			if (this.meta.ugcVisibilityForVisitor === 'local' && author.host != null) return true;
+			if (author.requireSigninToViewContents) return true;
+			return false;
+		};
+
 		fastify.get<{ Params: { user: string; page: string; } }>('/@:user/pages/:page', async (request, reply) => {
 			const { username, host } = Acct.parse(request.params.user);
 			const user = await this.usersRepository.findOneBy({
@@ -671,6 +699,7 @@ export class ClientServerService {
 			});
 
 			if (page) {
+				if (hiddenFromVisitor(user)) return await renderBase(reply);
 				const _page = await this.pageEntityService.pack(page);
 				const profile = await this.userProfilesRepository.findOneByOrFail({ userId: page.userId });
 				if (['public'].includes(page.visibility)) {
@@ -699,6 +728,8 @@ export class ClientServerService {
 			});
 
 			if (flash) {
+				const flashAuthor = await this.usersRepository.findOneBy({ id: flash.userId });
+				if (hiddenFromVisitor(flashAuthor)) return await renderBase(reply);
 				const _flash = await this.flashEntityService.pack(flash);
 				const profile = await this.userProfilesRepository.findOneByOrFail({ userId: flash.userId });
 				reply.header('Cache-Control', 'public, max-age=15');
@@ -723,6 +754,8 @@ export class ClientServerService {
 			});
 
 			if (clip && clip.isPublic) {
+				const clipAuthor = await this.usersRepository.findOneBy({ id: clip.userId });
+				if (hiddenFromVisitor(clipAuthor)) return await renderBase(reply);
 				const _clip = await this.clipEntityService.pack(clip);
 				const profile = await this.userProfilesRepository.findOneByOrFail({ userId: clip.userId });
 				reply.header('Cache-Control', 'public, max-age=15');
@@ -748,6 +781,8 @@ export class ClientServerService {
 			const post = await this.galleryPostsRepository.findOneBy({ id: request.params.post });
 
 			if (post) {
+				const postAuthor = await this.usersRepository.findOneBy({ id: post.userId });
+				if (hiddenFromVisitor(postAuthor)) return await renderBase(reply);
 				const _post = await this.galleryPostEntityService.pack(post);
 				const profile = await this.userProfilesRepository.findOneByOrFail({ userId: post.userId });
 				reply.header('Cache-Control', 'public, max-age=15');
@@ -772,6 +807,7 @@ export class ClientServerService {
 			});
 
 			if (channel) {
+				if (hiddenFromVisitor(null)) return await renderBase(reply);
 				const _channel = await this.channelEntityService.pack(channel);
 				reply.header('Cache-Control', 'public, max-age=15');
 				return await HtmlTemplateService.replyHtml(reply, ChannelPage({
@@ -808,7 +844,9 @@ export class ClientServerService {
 				userId: IsNull(),
 			});
 
-			if (announcement) {
+			// ロール限定お知らせは SSR (OGP) に内容を出さない。
+			// このルートは未ログインのクローラ等にも応答するため、API 側のロール確認を迂回しないよう本文を返さない。
+			if (announcement && !announcement.isRoleSpecified && !hiddenFromVisitor(null)) {
 				const _announcement = await this.announcementEntityService.pack(announcement);
 				reply.header('Cache-Control', 'public, max-age=3600');
 				return await HtmlTemplateService.replyHtml(reply, AnnouncementPage({
@@ -843,6 +881,7 @@ export class ClientServerService {
 
 			if (user == null) return;
 			if (user.host != null) return;
+			if (hiddenFromVisitor(user)) return;
 
 			const _user = await this.userEntityService.pack(user);
 
@@ -874,6 +913,15 @@ export class ClientServerService {
 			if (['specified', 'followers'].includes(note.visibility)) return;
 			if (note.userHost != null) return;
 
+			// 埋め込みも匿名アクセスの経路なので、REST/feed と同じ非公開設定を適用する
+			const embedProfile = await this.userProfilesRepository.findOneBy({ userId: note.userId });
+			if (!isNoteVisibleToAnonymousVisitor({
+				note: { visibility: note.visibility, localOnly: note.localOnly, createdAt: this.idService.parse(note.id).date },
+				author: note.user!,
+				profile: embedProfile,
+				ugcVisibilityForVisitor: this.meta.ugcVisibilityForVisitor,
+			})) return;
+
 			const _note = await this.noteEntityService.pack(note, null, { detail: true });
 
 			reply.header('Cache-Control', 'public, max-age=3600');
@@ -891,9 +939,12 @@ export class ClientServerService {
 
 			const clip = await this.clipsRepository.findOneBy({
 				id: request.params.clip,
+				isPublic: true,
 			});
 
 			if (clip == null) return;
+			const embedClipAuthor = await this.usersRepository.findOneBy({ id: clip.userId });
+			if (hiddenFromVisitor(embedClipAuthor)) return;
 
 			const _clip = await this.clipEntityService.pack(clip);
 
@@ -944,13 +995,28 @@ export class ClientServerService {
 			let sendHeader = true;
 
 			if (request.headers['origin']) {
-				const originURL = new URL(request.headers['origin']);
-				if (originURL.protocol !== 'https:') { // Clear-Site-Data only supports https
+				try {
+					const originURL = new URL(request.headers['origin']);
+					if (originURL.protocol !== 'https:') { // Clear-Site-Data only supports https
+						sendHeader = false;
+					}
+					if (originURL.host !== configUrl.host) {
+						sendHeader = false;
+					}
+				} catch {
+					// `Origin: null` など
 					sendHeader = false;
 				}
-				if (originURL.host !== configUrl.host) {
-					sendHeader = false;
-				}
+			}
+
+			// このページがサブリソースとして（fetchなど経由で）読み込まれた場合には送出しない
+			const secFetchDest = request.headers['sec-fetch-dest'];
+			if (secFetchDest != null && secFetchDest !== 'document') {
+				sendHeader = false;
+			}
+			const secFetchMode = request.headers['sec-fetch-mode'];
+			if (secFetchMode != null && secFetchMode !== 'navigate') {
+				sendHeader = false;
 			}
 
 			if (sendHeader) {

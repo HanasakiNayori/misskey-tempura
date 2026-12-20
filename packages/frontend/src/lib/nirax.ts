@@ -7,15 +7,8 @@
 
 import { onBeforeUnmount, onMounted, shallowRef } from 'vue';
 import { EventEmitter } from 'eventemitter3';
+import { safeURIDecode } from '@@/js/url.js';
 import type { Component, ShallowRef } from 'vue';
-
-function safeURIDecode(str: string): string {
-	try {
-		return decodeURIComponent(str);
-	} catch {
-		return str;
-	}
-}
 
 interface RouteDefBase {
 	path: string;
@@ -262,6 +255,12 @@ export class Nirax<DEF extends RouteDef[]> extends EventEmitter<RouterEvents> {
 	}
 
 	public resolve(fullPath: string): PathResolvedResult | null {
+		// 先頭が複数の `/` だと、後段で location.href に渡されたときに
+		// protocol-relative URL として外部ホストへ解釈される。内部パース前に1つへ畳む。
+		if (fullPath.startsWith('//')) {
+			fullPath = `/${fullPath.replace(/^\/+/, '')}`;
+		}
+
 		let path = fullPath;
 		let queryString: string | null = null;
 		let hash: string | null = null;

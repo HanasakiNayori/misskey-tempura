@@ -14,7 +14,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<div :class="$style.bodyTitle">
 			<span :class="$style.bodyIcon">
 				<template v-if="role.iconUrl">
-					<img :class="$style.bodyBadge" :src="role.iconUrl"/>
+					<img :class="$style.bodyBadge" :src="getProxiedImageUrl(role.iconUrl, 'preview')"/>
 				</template>
 				<template v-else>
 					<i v-if="role.isAdministrator" class="ti ti-crown" style="color: var(--MI_THEME-accent);"></i>
@@ -37,6 +37,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 import { } from 'vue';
 import * as Misskey from 'misskey-js';
 import { i18n } from '@/i18n.js';
+import { getProxiedImageUrl } from '@/utility/media-proxy.js';
 
 const props = withDefaults(defineProps<{
 	role: Misskey.entities.Role | Misskey.entities.IResponse['roles'][number];
@@ -49,22 +50,22 @@ const props = withDefaults(defineProps<{
 });
 </script>
 
-	<style lang="scss" module>
-	.root {
+<style lang="scss" module>
+.root {
 	display: flex;
 	align-items: center;
-	}
+}
 
-	.icon {
+.icon {
 	margin: 0 12px;
-	}
+}
 
-	.body {
+.body {
 	display: block;
 	padding: 16px 20px;
 	flex: 1;
 	border-left: solid 6px var(--color);
-	}
+}
 
 	.rainbow .body {
 	border-left: none;
@@ -103,28 +104,28 @@ const props = withDefaults(defineProps<{
 
 	.bodyTitle {
 	display: flex;
-	}
+}
 
-	.bodyIcon {
+.bodyIcon {
 	margin-right: 8px;
-	}
+}
 
-	.bodyBadge {
+.bodyBadge {
 	height: 1.3em;
 	vertical-align: -20%;
-	}
+}
 
-	.bodyName {
+.bodyName {
 	font-weight: bold;
-	}
+}
 
-	.bodyUsers {
+.bodyUsers {
 	margin-left: auto;
 	opacity: 0.7;
-	}
+}
 
-	.bodyDescription {
+.bodyDescription {
 	opacity: 0.7;
 	font-size: 85%;
-	}
-	</style>
+}
+</style>

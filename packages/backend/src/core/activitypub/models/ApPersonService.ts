@@ -11,16 +11,18 @@ import { DI } from '@/di-symbols.js';
 import type { FollowingsRepository, InstancesRepository, MiMeta, UserProfilesRepository, UserPublickeysRepository, UsersRepository } from '@/models/_.js';
 import type { Config } from '@/config.js';
 import type { MiLocalUser, MiRemoteUser } from '@/models/User.js';
-import { MiUser } from '@/models/User.js';
+import { MiUser, fieldNameSchema, fieldValueSchema } from '@/models/User.js';
 import { truncate } from '@/misc/truncate.js';
+import { sliceCodePoints, sliceCodeUnits } from '@/misc/slice-code-points.js';
+import { MAX_USER_EMOJIS } from '@/const.js';
 import type { CacheService } from '@/core/CacheService.js';
-import { normalizeForSearch } from '@/misc/normalize-for-search.js';
+import { normalizeTag } from '@/misc/normalize-tag.js';
 import { isDuplicateKeyValueError } from '@/misc/is-duplicate-key-value-error.js';
 import type Logger from '@/logger.js';
 import type { MiNote } from '@/models/Note.js';
 import type { IdService } from '@/core/IdService.js';
 import type { MfmService } from '@/core/MfmService.js';
-import { toArray } from '@/misc/prelude/array.js';
+import { toArray, toSingle } from '@/misc/prelude/array.js';
 import type { GlobalEventService } from '@/core/GlobalEventService.js';
 import type { FederatedInstanceService } from '@/core/FederatedInstanceService.js';
 import type { FetchInstanceMetadataService } from '@/core/FetchInstanceMetadataService.js';
@@ -40,7 +42,8 @@ import type { AccountMoveService } from '@/core/AccountMoveService.js';
 import { checkHttps } from '@/misc/check-https.js';
 import { HttpRequestService } from '@/core/HttpRequestService.js';
 import { AvatarDecorationService } from '@/core/AvatarDecorationService.js';
-import { getApId, getApType, getOneApHrefNullable, isActor, isCollection, isCollectionOrOrderedCollection, isPropertyValue } from '../type.js';
+import { fetchRemoteMisskeyUserProfile, parsePastDate } from '../remote-misskey-user.js';
+import { getApId, getApType, getOneApHrefNullable, isActor, isCollection, isCollectionOrOrderedCollection, isEmoji, isPropertyValue } from '../type.js';
 import { extractApHashtags } from './tag.js';
 import type { OnModuleInit } from '@nestjs/common';
 import type { ApNoteService } from './ApNoteService.js';
@@ -53,8 +56,25 @@ import type { IActor, ICollection, IObject, IOrderedCollection } from '../type.j
 
 const nameLength = 128;
 const summaryLength = 2048;
+const MAX_REMOTE_PROFILE_FIELDS = 16;
+const MAX_REMOTE_PROFILE_FIELD_VALUE_HTML_LENGTH = 8192;
 
 type Field = Record<'name' | 'value', string>;
+
+// 実装によっては数値を文字列で返すので、0 以上の整数として読めるものだけ受け付ける
+function parseTotalItems(value: unknown): number | undefined {
+	const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+	return typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+}
+
+function parseActorPublishedAt(published: unknown, misskeyApiCreatedAt: unknown): Date | null {
+	return parsePastDate(published) ?? parsePastDate(misskeyApiCreatedAt);
+}
+
+type CollectionInfo = {
+	isPublic: boolean;
+	totalItems: number | undefined;
+};
 
 @Injectable()
 export class ApPersonService implements OnModuleInit {
@@ -258,7 +278,7 @@ export class ApPersonService implements OnModuleInit {
 		return null;
 	}
 
-	private async resolveAvatarAndBanner(user: MiRemoteUser, host: string | null, icon: any, image: any): Promise<Partial<Pick<MiRemoteUser, 'avatarId' | 'bannerId' | 'avatarUrl' | 'bannerUrl' | 'avatarBlurhash' | 'bannerBlurhash' | 'avatarDecorations'>>> {
+	private async resolveAvatarAndBanner(user: MiRemoteUser, host: string | null, icon: any, image: any, avatarDecorations: unknown = undefined): Promise<Partial<Pick<MiRemoteUser, 'avatarId' | 'bannerId' | 'avatarUrl' | 'bannerUrl' | 'avatarBlurhash' | 'bannerBlurhash' | 'avatarDecorations'>>> {
 		if (user == null) throw new Error('failed to create user: user is null');
 
 		const [avatar, banner] = await Promise.all([icon, image].map(img => {
@@ -303,35 +323,9 @@ export class ApPersonService implements OnModuleInit {
 		};
 
 		if (host) {
-			const instance = await this.federatedInstanceService.fetch(host);
-			console.log('avatarDecorationFetch: start');
-			if (instance?.softwareName === 'misskey') {
-				const remoteUserId = user.uri.split('/users/')[1];
-				const userMetaRequest = await this.httpRequestService.send(`https://${instance.host}/api/users/show`, {
-					method: 'POST',
-					headers: {
-						'Content-Type': 'application/json',
-					},
-					body: JSON.stringify({
-						'userId': remoteUserId,
-					}),
-				});
-				const res: any = await userMetaRequest.json();
-				if (res.avatarDecorations) {
-					const localDecos = await this.avatarDecorationService.getAll();
-					// ローカルのデコレーションとして登録する
-					for (const deco of res.avatarDecorations) {
-						if (localDecos.some((v) => v.id === deco.id)) continue;
-						await this.avatarDecorationService.create({
-							id: deco.id,
-							updatedAt: null,
-							url: deco.url,
-							name: `import_${host}_${deco.id}`,
-							description: `Imported from ${host}`,
-						});
-					}
-					Object.assign(returnData, { avatarDecorations: res.avatarDecorations });
-				}
+			const collected = await this.avatarDecorationService.resolveRemoteAvatarDecorations(host, avatarDecorations);
+			if (collected != null) {
+				Object.assign(returnData, { avatarDecorations: collected });
 			}
 		}
 
@@ -362,24 +356,20 @@ export class ApPersonService implements OnModuleInit {
 
 		const fields = this.analyzeAttachments(person.attachment ?? []);
 
-		const tags = extractApHashtags(person.tag).map(normalizeForSearch).splice(0, 32);
+		const tags = extractApHashtags(person.tag).splice(0, 32).map(normalizeTag);
 
 		const isBot = getApType(object) === 'Service' || getApType(object) === 'Application';
 
-		const [followingVisibility, followersVisibility] = await Promise.all(
-			[
-				this.isPublicCollection(person.following, resolver),
-				this.isPublicCollection(person.followers, resolver),
-			].map((p): Promise<'public' | 'private'> => p
-				.then(isPublic => isPublic ? 'public' : 'private')
-				.catch(err => {
-					if (!(err instanceof StatusError) || err.isRetryable) {
-						this.logger.error('error occurred while fetching following/followers collection', { stack: err });
-					}
-					return 'private';
-				}),
-			),
-		);
+		const collections = await this.fetchCollections(person, resolver);
+		const [followingVisibility, followersVisibility] = [collections.following, collections.followers].map((c): 'public' | 'private' => {
+			if (c.status === 'rejected') {
+				if (!(c.reason instanceof StatusError) || c.reason.isRetryable) {
+					this.logger.error('error occurred while fetching following/followers collection', { stack: c.reason });
+				}
+				return 'private';
+			}
+			return c.value.isPublic ? 'public' : 'private';
+		});
 
 		const bday = person['vcard:bday']?.match(/^\d{4}-\d{2}-\d{2}/);
 
@@ -393,56 +383,18 @@ export class ApPersonService implements OnModuleInit {
 			throw new Error('unexpected schema of person url: ' + url);
 		}
 
-		let followersCount: number | undefined;
-
-		if (typeof person.followers === 'string') {
-			try {
-				const data = await fetch(person.followers, {
-					headers: { Accept: 'application/json' },
-				});
-				const jsonData = JSON.parse(await data.text());
-
-				followersCount = jsonData.totalItems;
-			} catch {
-				followersCount = undefined;
-			}
-		}
-
-		let followingCount: number | undefined;
-
-		if (typeof person.following === 'string') {
-			try {
-				const data = await fetch(person.following, {
-					headers: { Accept: 'application/json' },
-				});
-				const jsonData = JSON.parse(await data.text());
-
-				followingCount = jsonData.totalItems;
-			} catch (e) {
-				followingCount = undefined;
-			}
-		}
-
-		let notesCount: number | undefined;
-
-		if (typeof person.outbox === 'string') {
-			try {
-				const data = await fetch(person.outbox, {
-					headers: { Accept: 'application/json' },
-				});
-				const jsonData = JSON.parse(await data.text());
-
-				notesCount = jsonData.totalItems;
-			} catch (e) {
-				notesCount = undefined;
-			}
-		}
+		// 件数は公開範囲の判定と同じ取得結果から読む。取得は resolver を通すので、signToActivityPubGet が有効なら署名付きになる
+		const followersCount = this.totalItemsOf(collections.followers);
+		const followingCount = this.totalItemsOf(collections.following);
+		const notesCount = this.totalItemsOf(collections.outbox);
+		const misskeyUserProfile = await fetchRemoteMisskeyUserProfile(this.httpRequestService, host, person);
+		const registeredAt = parseActorPublishedAt(person.published, misskeyUserProfile?.createdAt);
 
 		// Create user
 		let user: MiRemoteUser | null = null;
 
 		//#region カスタム絵文字取得
-		const emojis = await this.apNoteService.extractEmojis(person.tag ?? [], host)
+		const emojis = await this.apNoteService.extractEmojis(this.limitEmojiTags(person.tag), host)
 			.then(_emojis => _emojis.map(emoji => emoji.name))
 			.catch(err => {
 				this.logger.error('error occurred while fetching user emojis', { stack: err });
@@ -458,6 +410,7 @@ export class ApPersonService implements OnModuleInit {
 					avatarId: null,
 					bannerId: null,
 					lastFetchedAt: new Date(),
+					registeredAt,
 					name: truncate(person.name, nameLength),
 					isLocked: person.manuallyApprovesFollowers,
 					movedToUri: person.movedTo,
@@ -500,9 +453,9 @@ export class ApPersonService implements OnModuleInit {
 					tags,
 					isBot,
 					isCat: (person as any).isCat === true,
-					requireSigninToViewContents: (person as any)._misskey_requireSigninToViewContents === true,
-					makeNotesFollowersOnlyBefore: (person as any)._misskey_makeNotesFollowersOnlyBefore ?? null,
-					makeNotesHiddenBefore: (person as any)._misskey_makeNotesHiddenBefore ?? null,
+					requireSigninToViewContents: person._misskey_requireSigninToViewContents === true,
+					makeNotesFollowersOnlyBefore: person._misskey_makeNotesFollowersOnlyBefore ?? null,
+					makeNotesHiddenBefore: person._misskey_makeNotesHiddenBefore ?? null,
 					emojis,
 				})) as MiRemoteUser;
 
@@ -511,7 +464,7 @@ export class ApPersonService implements OnModuleInit {
 				if (person._misskey_summary) {
 					_description = truncate(person._misskey_summary, summaryLength);
 				} else if (person.summary) {
-					_description = this.apMfmService.htmlToMfm(truncate(person.summary, summaryLength), person.tag);
+					_description = this.apMfmService.htmlToMfm(truncate(person.summary, summaryLength), { tag: person.tag });
 				}
 
 				await transactionalEntityManager.save(new MiUserProfile({
@@ -573,7 +526,7 @@ export class ApPersonService implements OnModuleInit {
 
 		//#region アバターとヘッダー画像をフェッチ
 		try {
-			const updates = await this.resolveAvatarAndBanner(user, host, person.icon, person.image);
+			const updates = await this.resolveAvatarAndBanner(user, host, person.icon, person.image, misskeyUserProfile?.avatarDecorations);
 			await this.usersRepository.update(user.id, updates);
 			user = { ...user, ...updates };
 
@@ -621,7 +574,7 @@ export class ApPersonService implements OnModuleInit {
 		this.logger.info(`Updating the Person: ${person.id}`);
 
 		// カスタム絵文字取得
-		const emojis = await this.apNoteService.extractEmojis(person.tag ?? [], exist.host).catch(e => {
+		const emojis = await this.apNoteService.extractEmojis(this.limitEmojiTags(person.tag), exist.host).catch(e => {
 			this.logger.info(`extractEmojis: ${e}`);
 			return [];
 		});
@@ -630,86 +583,47 @@ export class ApPersonService implements OnModuleInit {
 
 		const fields = this.analyzeAttachments(person.attachment ?? []);
 
-		const tags = extractApHashtags(person.tag).map(normalizeForSearch).splice(0, 32);
+		const tags = extractApHashtags(person.tag).splice(0, 32).map(normalizeTag);
 
-		const [followingVisibility, followersVisibility] = await Promise.all(
-			[
-				this.isPublicCollection(person.following, resolver),
-				this.isPublicCollection(person.followers, resolver),
-			].map((p): Promise<'public' | 'private' | undefined> => p
-				.then(isPublic => isPublic ? 'public' : 'private')
-				.catch(err => {
-					if (!(err instanceof StatusError) || err.isRetryable) {
-						this.logger.error('error occurred while fetching following/followers collection', { stack: err });
-						// Do not update the visibiility on transient errors.
-						return undefined;
-					}
-					return 'private';
-				}),
-			),
-		);
+		const collections = await this.fetchCollections(person, resolver);
+		const [followingVisibility, followersVisibility] = [collections.following, collections.followers].map((c): 'public' | 'private' | undefined => {
+			if (c.status === 'rejected') {
+				if (!(c.reason instanceof StatusError) || c.reason.isRetryable) {
+					this.logger.error('error occurred while fetching following/followers collection', { stack: c.reason });
+					// Do not update the visibiility on transient errors.
+					return undefined;
+				}
+				return 'private';
+			}
+			return c.value.isPublic ? 'public' : 'private';
+		});
 
 		const bday = person['vcard:bday']?.match(/^\d{4}-\d{2}-\d{2}/);
 
 		const url = getOneApHrefNullable(person.url);
 
-		let host = null;
+		if (person.id == null) {
+			throw new Error('Refusing to update person without id');
+		}
 
-		if (url && !checkHttps(url)) {
+		if (url != null && !checkHttps(url)) {
 			throw new Error('unexpected schema of person url: ' + url);
 		}
 
-		let followersCount: number | undefined;
+		// person.url は表示用のプロフィールリンクであり、actor と別ホストを指すことがある。
+		// avatarDecorations 取り込みの fetch 先には、署名検証済みの actor URI のホストを使う。
+		const host = this.utilityService.punyHost(uri);
 
-		if (typeof person.followers === 'string') {
-			try {
-				const data = await fetch(person.followers, {
-					headers: { Accept: 'application/json' },
-				});
-				const jsonData = JSON.parse(await data.text());
-
-				followersCount = jsonData.totalItems;
-			} catch {
-				followersCount = undefined;
-			}
-		}
-
-		let followingCount: number | undefined;
-
-		if (typeof person.following === 'string') {
-			try {
-				const data = await fetch(person.following, {
-					headers: { Accept: 'application/json' },
-				});
-				const jsonData = JSON.parse(await data.text());
-
-				followingCount = jsonData.totalItems;
-			} catch {
-				followingCount = undefined;
-			}
-		}
-
-		let notesCount: number | undefined;
-
-		if (typeof person.outbox === 'string') {
-			try {
-				const data = await fetch(person.outbox, {
-					headers: { Accept: 'application/json' },
-				});
-				const jsonData = JSON.parse(await data.text());
-
-				notesCount = jsonData.totalItems;
-			} catch (e) {
-				notesCount = undefined;
-			}
-		}
-
-		if (url) {
-			host = new URL(url).host;
-		}
+		// 件数は公開範囲の判定と同じ取得結果から読む。取得は resolver を通すので、signToActivityPubGet が有効なら署名付きになる
+		const followersCount = this.totalItemsOf(collections.followers);
+		const followingCount = this.totalItemsOf(collections.following);
+		const notesCount = this.totalItemsOf(collections.outbox);
+		const misskeyUserProfile = await fetchRemoteMisskeyUserProfile(this.httpRequestService, host, person);
+		const registeredAt = parseActorPublishedAt(person.published, exist.registeredAt == null ? misskeyUserProfile?.createdAt : null);
 
 		const updates = {
 			lastFetchedAt: new Date(),
+			...(registeredAt != null ? { registeredAt } : {}),
 			inbox: person.inbox,
 			sharedInbox: person.sharedInbox ?? person.endpoints?.sharedInbox ?? null,
 			followersUri: person.followers ? getApId(person.followers) : undefined,
@@ -744,14 +658,14 @@ export class ApPersonService implements OnModuleInit {
 			approved: true,
 			isBot: getApType(object) === 'Service' || getApType(object) === 'Application',
 			isCat: (person as any).isCat === true,
+			requireSigninToViewContents: person._misskey_requireSigninToViewContents === true,
+			makeNotesFollowersOnlyBefore: person._misskey_makeNotesFollowersOnlyBefore ?? null,
+			makeNotesHiddenBefore: person._misskey_makeNotesHiddenBefore ?? null,
 			isLocked: person.manuallyApprovesFollowers,
 			movedToUri: person.movedTo ?? null,
 			alsoKnownAs: person.alsoKnownAs ? toArray(person.alsoKnownAs) : null,
 			isExplorable: person.discoverable,
-			requireSigninToViewContents: (person as any)._misskey_requireSigninToViewContents === true,
-			makeNotesFollowersOnlyBefore: (person as any)._misskey_makeNotesFollowersOnlyBefore ?? null,
-			makeNotesHiddenBefore: (person as any)._misskey_makeNotesHiddenBefore ?? null,
-			...(await this.resolveAvatarAndBanner(exist, host, person.icon, person.image).catch(() => ({}))),
+			...(await this.resolveAvatarAndBanner(exist, host, person.icon, person.image, misskeyUserProfile?.avatarDecorations).catch(() => ({}))),
 		} as Partial<MiRemoteUser> & Pick<MiRemoteUser, 'isBot' | 'isCat' | 'isLocked' | 'movedToUri' | 'alsoKnownAs' | 'isExplorable'>;
 
 		const moving = ((): boolean => {
@@ -791,7 +705,7 @@ export class ApPersonService implements OnModuleInit {
 		if (person._misskey_summary) {
 			_description = truncate(person._misskey_summary, summaryLength);
 		} else if (person.summary) {
-			_description = this.apMfmService.htmlToMfm(truncate(person.summary, summaryLength), person.tag);
+			_description = this.apMfmService.htmlToMfm(truncate(person.summary, summaryLength), { tag: person.tag });
 		}
 
 		await this.userProfilesRepository.update({ userId: exist.id }, {
@@ -821,7 +735,7 @@ export class ApPersonService implements OnModuleInit {
 
 		const updated = { ...exist, ...updates };
 
-		this.cacheService.uriPersonCache.set(uri, updated);
+		this.cacheService.uriPersonCache.delete(uri);
 
 		// 移行処理を行う
 		if (updated.movedAt && (
@@ -870,15 +784,35 @@ export class ApPersonService implements OnModuleInit {
 		const fields: Field[] = [];
 
 		if (Array.isArray(attachments)) {
-			for (const attachment of attachments.filter(isPropertyValue)) {
+			for (const attachment of attachments) {
+				if (fields.length === MAX_REMOTE_PROFILE_FIELDS) break;
+				if (!isPropertyValue(attachment)) continue;
 				fields.push({
-					name: attachment.name,
-					value: this.mfmService.fromHtml(attachment.value),
+					name: sliceCodePoints(attachment.name, fieldNameSchema.maxLength),
+					value: sliceCodePoints(this.mfmService.fromHtml(sliceCodeUnits(attachment.value, MAX_REMOTE_PROFILE_FIELD_VALUE_HTML_LENGTH)), fieldValueSchema.maxLength),
 				});
 			}
 		}
 
 		return fields;
+	}
+
+	@bindThis
+	private limitEmojiTags(tags: IObject | IObject[] | undefined): IObject[] {
+		const names = new Set<string>();
+		const result: IObject[] = [];
+		for (const tag of toArray(tags)) {
+			if (result.length >= MAX_USER_EMOJIS) break;
+			// extractEmojis と同じ検査を通るものだけを対象にする
+			if (getApType(tag) !== 'Emoji' || tag.icon == null || !isEmoji(tag) || typeof tag.name !== 'string') continue;
+			const url = toSingle(tag.icon)?.url;
+			if (typeof url !== 'string' || !checkHttps(url)) continue;
+			const name = tag.name.replaceAll(':', '');
+			if (names.has(name)) continue;
+			names.add(name);
+			result.push(tag);
+		}
+		return result;
 	}
 
 	@bindThis
@@ -925,6 +859,15 @@ export class ApPersonService implements OnModuleInit {
 		});
 	}
 
+	private async findUserFromMaster(where: { id: MiUser['id'] } | { uri: string }): Promise<MiUser | null> {
+		const queryRunner = this.db.createQueryRunner('master');
+		try {
+			return await queryRunner.manager.findOneBy(MiUser, where);
+		} finally {
+			await queryRunner.release();
+		}
+	}
+
 	/**
 	 * リモート由来のアカウント移行処理を行います
 	 * @param src 移行元アカウント（リモートかつupdatePerson後である必要がある、というかこれ自体がupdatePersonで呼ばれる前提）
@@ -940,14 +883,16 @@ export class ApPersonService implements OnModuleInit {
 		let dst = await this.fetchPerson(src.movedToUri);
 
 		if (dst && this.userEntityService.isLocalUser(dst)) {
-			// targetがローカルユーザーだった場合データベースから引っ張ってくる
-			dst = await this.usersRepository.findOneByOrFail({ uri: src.movedToUri }) as MiLocalUser;
+			// ローカルユーザーの uri は null なので、ID で最新の移行設定を取得する
+			const localDst = await this.findUserFromMaster({ id: dst.id });
+			if (localDst == null) throw new Error('user not found');
+			dst = localDst as MiLocalUser;
 		} else if (dst) {
 			if (movePreventUris.includes(src.movedToUri)) return 'skip: circular move';
 
 			// targetを見つけたことがあるならtargetをupdatePersonする
 			await this.updatePerson(src.movedToUri, undefined, undefined, [...movePreventUris, src.uri]);
-			dst = await this.fetchPerson(src.movedToUri) ?? dst;
+			dst = await this.findUserFromMaster({ uri: src.movedToUri }) as MiRemoteUser | null ?? dst;
 		} else {
 			if (this.utilityService.isUriLocal(src.movedToUri)) {
 				// ローカルユーザーっぽいのにfetchPersonで見つからないということはmovedToUriが間違っている
@@ -959,8 +904,9 @@ export class ApPersonService implements OnModuleInit {
 			dst = await this.resolvePerson(src.movedToUri);
 		}
 
-		if (dst.movedToUri === dst.uri) return 'skip: movedTo itself (dst)'; // ？？？
-		if (src.movedToUri !== dst.uri) return 'skip: missmatch uri'; // ？？？
+		const dstUri = this.userEntityService.getUserUri(dst);
+		if (dst.movedToUri === dstUri) return 'skip: movedTo itself (dst)'; // ？？？
+		if (src.movedToUri !== dstUri) return 'skip: missmatch uri'; // ？？？
 		if (dst.movedToUri === src.uri) return 'skip: dst.movedToUri === src.uri';
 		if (!dst.alsoKnownAs || dst.alsoKnownAs.length === 0) {
 			return 'skip: dst.alsoKnownAs is empty';
@@ -974,15 +920,30 @@ export class ApPersonService implements OnModuleInit {
 		return 'ok';
 	}
 
+	/**
+	 * following / followers / outbox をそれぞれ一度だけ並列に取得する
+	 */
 	@bindThis
-	private async isPublicCollection(collection: string | ICollection | IOrderedCollection | undefined, resolver: Resolver): Promise<boolean> {
-		if (collection) {
-			const resolved = await resolver.resolveCollection(collection);
-			if (resolved.first || (resolved as ICollection).items || (resolved as IOrderedCollection).orderedItems) {
-				return true;
-			}
-		}
+	private async fetchCollections(person: IActor, resolver: Resolver): Promise<Record<'following' | 'followers' | 'outbox', PromiseSettledResult<CollectionInfo>>> {
+		const [following, followers, outbox] = await Promise.allSettled([
+			this.fetchCollectionInfo(person.following, resolver),
+			this.fetchCollectionInfo(person.followers, resolver),
+			this.fetchCollectionInfo(person.outbox, resolver),
+		]);
+		return { following, followers, outbox };
+	}
 
-		return false;
+	private async fetchCollectionInfo(collection: string | ICollection | IOrderedCollection | undefined, resolver: Resolver): Promise<CollectionInfo> {
+		if (!collection) return { isPublic: false, totalItems: undefined };
+
+		const resolved = await resolver.resolveCollection(collection);
+		return {
+			isPublic: !!(resolved.first || (resolved as ICollection).items || (resolved as IOrderedCollection).orderedItems),
+			totalItems: parseTotalItems(resolved.totalItems),
+		};
+	}
+
+	private totalItemsOf(result: PromiseSettledResult<CollectionInfo>): number | undefined {
+		return result.status === 'fulfilled' ? result.value.totalItems : undefined;
 	}
 }

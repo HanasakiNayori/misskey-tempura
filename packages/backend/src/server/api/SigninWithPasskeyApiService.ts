@@ -21,8 +21,9 @@ import { WebAuthnService } from '@/core/WebAuthnService.js';
 import Logger from '@/logger.js';
 import { LoggerService } from '@/core/LoggerService.js';
 import type { IdentifiableError } from '@/misc/identifiable-error.js';
+import { LoginRiskService } from '@/core/LoginRiskService.js';
 import { RateLimiterService } from './RateLimiterService.js';
-import { SigninService } from './SigninService.js';
+import { SigninService, sanitizeSigninHeaders } from './SigninService.js';
 import type { AuthenticationResponseJSON } from '@simplewebauthn/server';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
@@ -47,6 +48,7 @@ export class SigninWithPasskeyApiService {
 		private signinService: SigninService,
 		private webAuthnService: WebAuthnService,
 		private loggerService: LoggerService,
+		private loginRiskService: LoginRiskService,
 	) {
 		this.logger = this.loggerService.getLogger('PasskeyAuth');
 	}
@@ -57,6 +59,7 @@ export class SigninWithPasskeyApiService {
 			Body: {
 				credential?: AuthenticationResponseJSON;
 				context?: string;
+				deviceToken?: string;
 			};
 		}>,
 		reply: FastifyReply,
@@ -78,7 +81,7 @@ export class SigninWithPasskeyApiService {
 				id: this.idService.gen(),
 				userId: userId,
 				ip: request.ip,
-				headers: request.headers as any,
+				headers: sanitizeSigninHeaders(request.headers as any),
 				success: false,
 			});
 			return error(status ?? 500, failure ?? { id: '4e30e80c-e338-45a0-8c8f-44455efa3b76' });
@@ -89,11 +92,10 @@ export class SigninWithPasskeyApiService {
 				this.logger.warn('Recieved signin with passkey request from localhost IP address for rate limiting in production environment. This is likely due to an improper trustProxy setting in the config file.');
 			}
 
-			try {
 			// Not more than 1 API call per 250ms and not more than 100 attempts per 30min
 			// NOTE: 1 Sign-in require 2 API calls
-				await this.rateLimiterService.limit({ key: 'signin-with-passkey', duration: 60 * 30 * 1000, max: 200, minInterval: 250 }, getIpHash(request.ip));
-			} catch (_) {
+			const rateLimit = await this.rateLimiterService.limit({ key: 'signin-with-passkey', duration: 60 * 30 * 1000, max: 200, minInterval: 250 }, getIpHash(request.ip));
+			if (rateLimit != null) {
 				reply.code(429);
 				return {
 					error: {
@@ -118,8 +120,9 @@ export class SigninWithPasskeyApiService {
 		}
 
 		const context = body.context;
-		if (!context || typeof context !== 'string') {
-			// If try Authentication without context
+		// context is always generated server-side by randomUUID(), so reject anything that is not a UUID
+		if (!context || typeof context !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(context)) {
+			// If try Authentication without valid context
 			return error(400, {
 				id: '1658cc2e-4495-461f-aee4-d403cdf073c1',
 			});
@@ -171,7 +174,9 @@ export class SigninWithPasskeyApiService {
 			});
 		}
 
-		const signinResponse = this.signinService.signin(request, reply, user);
+		// パスキーで本人確認済みなので、stepUp でも通知だけにして学習もする
+		const ev = await this.loginRiskService.evaluate({ user, ip: request.ip, headers: request.headers, deviceToken: body.deviceToken });
+		const signinResponse = await this.signinService.signin(request, reply, user, { ev, learn: true });
 		return {
 			signinResponse: signinResponse,
 		};

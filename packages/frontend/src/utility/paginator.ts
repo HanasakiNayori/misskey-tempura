@@ -11,7 +11,7 @@ import { misskeyApi } from '@/utility/misskey-api.js';
 const MAX_ITEMS = 30;
 const MAX_QUEUE_ITEMS = 100;
 const FIRST_FETCH_LIMIT = 15;
-const SECOND_FETCH_LIMIT = 30;
+export const SECOND_FETCH_LIMIT = 30;
 
 export type MisskeyEntity = {
 	id: string;
@@ -40,6 +40,7 @@ export interface IPaginator<T = unknown, _T = T & MisskeyEntity> {
 	 */
 	items: Ref<_T[]> | ShallowRef<_T[]>;
 	queuedAheadItemsCount: Ref<number>;
+	queuedAheadItemsDropped: Ref<boolean>;
 	fetching: Ref<boolean>;
 	fetchingOlder: Ref<boolean>;
 	fetchingNewer: Ref<boolean>;
@@ -47,6 +48,7 @@ export interface IPaginator<T = unknown, _T = T & MisskeyEntity> {
 	canFetchNewer: Ref<boolean>;
 	canSearch: boolean;
 	error: Ref<boolean>;
+	fetchOlderFailed: Ref<boolean>;
 	computedParams: ComputedRef<Misskey.Endpoints[PaginatorCompatibleEndpointPaths]['req'] | null | undefined> | null;
 	initialId: MisskeyEntity['id'] | null;
 	initialDate: number | null;
@@ -58,13 +60,15 @@ export interface IPaginator<T = unknown, _T = T & MisskeyEntity> {
 	init(): Promise<void>;
 	reload(): Promise<void>;
 	fetchOlder(): Promise<void>;
-	fetchNewer(options?: { toQueue?: boolean }): Promise<void>;
+	fetchNewer(options?: { toQueue?: boolean }): Promise<number>;
+	getRetainedIds(): Set<MisskeyEntity['id']>;
 	trim(trigger?: boolean): void;
+	sortItemsNewestFirst(trigger?: boolean): void;
 	unshiftItems(newItems: (_T)[]): void;
 	pushItems(oldItems: (_T)[]): void;
 	prepend(item: _T): void;
 	enqueue(item: _T): void;
-	releaseQueue(): void;
+	releaseQueue(options?: { trim?: boolean }): void;
 	removeItem(id: string): void;
 	updateItem(id: string, updater: (item: _T) => _T): void;
 }
@@ -81,6 +85,7 @@ export class Paginator<
 	public items: SRef extends true ? ShallowRef<T[]> : Ref<T[]>;
 
 	public queuedAheadItemsCount = ref(0);
+	public queuedAheadItemsDropped = ref(false);
 	public fetching = ref(true);
 	public fetchingOlder = ref(false);
 	public fetchingNewer = ref(false);
@@ -88,6 +93,7 @@ export class Paginator<
 	public canFetchNewer = ref(false);
 	public canSearch = false;
 	public error = ref(false);
+	public fetchOlderFailed = ref(false);
 	private endpoint: Endpoint;
 	private limit: number;
 	private params: E['req'] | (() => E['req']);
@@ -107,6 +113,10 @@ export class Paginator<
 	private canFetchDetection: 'safe' | 'limit' | null = null;
 	private aheadQueue: T[] = [];
 	private useShallowRef: SRef;
+	private useDateCursorWhenEmpty: boolean;
+	private sinceIdResponseOrder: 'ascending' | 'descending';
+	private newestDateCursor: number | null = null;
+	private generation = 0;
 
 	// 配列内の要素をどのような順序で並べるか
 	// newest: 新しいものが先頭 (default)
@@ -138,6 +148,13 @@ export class Paginator<
 
 		useShallowRef?: SRef;
 
+		// 結果が空のまま新着取得を繰り返す場合に、前回取得時刻以降だけを見る。
+		// IDカーソルが作れない状態で全履歴を毎回走査するのを防ぐ。
+		useDateCursorWhenEmpty?: boolean;
+
+		// sinceId指定時のAPI応答順。多くのendpointは昇順だが、roles/notes のように降順のものもある。
+		sinceIdResponseOrder?: 'ascending' | 'descending';
+
 		canSearch?: boolean;
 		searchParamName?: keyof E['req'];
 	}) {
@@ -161,6 +178,8 @@ export class Paginator<
 		this.offsetMode = props.offsetMode ?? false;
 		this.canSearch = props.canSearch ?? false;
 		this.searchParamName = props.searchParamName ?? 'search';
+		this.useDateCursorWhenEmpty = props.useDateCursorWhenEmpty ?? false;
+		this.sinceIdResponseOrder = props.sinceIdResponseOrder ?? 'ascending';
 
 		this.getNewestId = this.getNewestId.bind(this);
 		this.getOldestId = this.getOldestId.bind(this);
@@ -169,6 +188,7 @@ export class Paginator<
 		this.setParams = this.setParams.bind(this);
 		this.fetchOlder = this.fetchOlder.bind(this);
 		this.fetchNewer = this.fetchNewer.bind(this);
+		this.sortItemsNewestFirst = this.sortItemsNewestFirst.bind(this);
 		this.unshiftItems = this.unshiftItems.bind(this);
 		this.pushItems = this.pushItems.bind(this);
 		this.prepend = this.prepend.bind(this);
@@ -191,11 +211,22 @@ export class Paginator<
 		return this.items.value.map(x => x.id).sort().at(0);
 	}
 
+	public getRetainedIds(): Set<MisskeyEntity['id']> {
+		const ids = new Set(this.items.value.map(item => item.id));
+		for (const item of this.aheadQueue) ids.add(item.id);
+		return ids;
+	}
+
 	public async init(): Promise<void> {
+		const generation = ++this.generation;
 		this.items.value = [];
 		this.aheadQueue = [];
 		this.queuedAheadItemsCount.value = 0;
+		this.queuedAheadItemsDropped.value = false;
 		this.fetching.value = true;
+		this.fetchingOlder.value = false;
+		this.fetchingNewer.value = false;
+		this.fetchOlderFailed.value = false;
 
 		const data: E['req'] = {
 			...(typeof this.params === 'function' ? this.params() : this.params),
@@ -214,15 +245,16 @@ export class Paginator<
 			} : {}),
 		};
 
-		const apiRes = (await misskeyApi(this.endpoint, data).catch(_ => {
-			this.error.value = true;
-			this.fetching.value = false;
-			return null;
-		})) as T[] | null;
+		const requestedAt = Date.now();
+		const apiRes = (await misskeyApi(this.endpoint, data).catch(() => null)) as T[] | null;
+		if (generation !== this.generation) return;
 
 		if (apiRes == null) {
+			this.error.value = true;
+			this.fetching.value = false;
 			return;
 		}
+		if (this.useDateCursorWhenEmpty) this.newestDateCursor = requestedAt;
 
 		// 逆順で返ってくるので
 		if ((this.initialId || this.initialDate) && this.initialDirection === 'newer') {
@@ -265,6 +297,7 @@ export class Paginator<
 
 	public async fetchOlder(): Promise<void> {
 		if (!this.canFetchOlder.value || this.fetching.value || this.fetchingOlder.value || this.items.value.length === 0) return;
+		const generation = this.generation;
 		this.fetchingOlder.value = true;
 
 		const data = {
@@ -282,12 +315,16 @@ export class Paginator<
 		const apiRes = (await misskeyApi<Endpoint, E['req'], T[]>(this.endpoint, data as any).catch(_ => {
 			return null;
 		})) as T[] | null;
+		if (generation !== this.generation) return;
 
 		this.fetchingOlder.value = false;
 
 		if (apiRes == null) {
+			this.fetchOlderFailed.value = true;
 			return;
 		}
+
+		this.fetchOlderFailed.value = false;
 
 		for (let i = 0; i < apiRes.length; i++) {
 			const item = apiRes[i];
@@ -317,9 +354,13 @@ export class Paginator<
 
 	public async fetchNewer(options: {
 		toQueue?: boolean;
-	} = {}): Promise<void> {
+	} = {}): Promise<number> {
+		const generation = this.generation;
 		this.fetchingNewer.value = true;
 
+		const newestId = this.getNewestId();
+		const usesAscendingCursor = this.sinceIdResponseOrder === 'ascending' && !this.offsetMode && (newestId != null || (this.useDateCursorWhenEmpty && newestId == null && this.newestDateCursor != null));
+		const requestedAt = Date.now();
 		const data = {
 			...(typeof this.params === 'function' ? this.params() : this.params),
 			...(this.computedParams ? this.computedParams.value : {}),
@@ -328,33 +369,46 @@ export class Paginator<
 			...(this.offsetMode ? {
 				offset: this.items.value.length,
 			} : {
-				sinceId: this.getNewestId(),
+				sinceId: newestId,
+				...(this.useDateCursorWhenEmpty && newestId == null && this.newestDateCursor != null ? {
+					sinceDate: this.newestDateCursor,
+				} : {}),
 			}),
 		} as E['req'];
 
 		const apiRes = (await misskeyApi<Endpoint, E['req'], T[]>(this.endpoint, data as any).catch(_ => {
 			return null;
 		})) as T[] | null;
+		if (generation !== this.generation) return -2;
 
 		this.fetchingNewer.value = false;
+		if (apiRes != null && this.useDateCursorWhenEmpty) this.newestDateCursor = requestedAt;
 
-		if (apiRes == null || apiRes.length === 0) {
+		if (apiRes == null) {
+			this.canFetchNewer.value = false;
+			return -1;
+		}
+		if (apiRes.length === 0) {
 			this.canFetchNewer.value = false;
 			// 余計なre-renderを防止するためここで終了
-			return;
+			return 0;
 		}
 
+		const newestFirst = usesAscendingCursor ? apiRes.toReversed() : apiRes;
+		const oldestFirst = usesAscendingCursor ? apiRes : apiRes.toReversed();
+
 		if (options.toQueue) {
-			this.aheadQueue.unshift(...apiRes.toReversed());
+			this.aheadQueue.unshift(...newestFirst);
 			if (this.aheadQueue.length > MAX_QUEUE_ITEMS) {
+				this.queuedAheadItemsDropped.value = true;
 				this.aheadQueue = this.aheadQueue.slice(0, MAX_QUEUE_ITEMS);
 			}
 			this.queuedAheadItemsCount.value = this.aheadQueue.length;
 		} else {
 			if (this.order.value === 'oldest') {
-				this.pushItems(apiRes);
+				this.pushItems(oldestFirst);
 			} else {
-				this.unshiftItems(apiRes.toReversed(), false);
+				this.unshiftItems(newestFirst, false);
 			}
 		}
 
@@ -367,11 +421,17 @@ export class Paginator<
 		}
 		// canFetchDetectionが'safe'の場合・apiRes.length === 0 の場合は apiRes.length === 0 の場合に canFetchNewer.value = false になるが、
 		// 余計な re-render を防ぐために上部で処理している。そのため、ここでは何もしない
+		return apiRes.length;
 	}
 
 	public trim(trigger = true): void {
 		if (this.items.value.length >= MAX_ITEMS) this.canFetchOlder.value = true;
 		this.items.value = this.items.value.slice(0, MAX_ITEMS);
+		if (this.useShallowRef && trigger) triggerRef(this.items);
+	}
+
+	public sortItemsNewestFirst(trigger = true): void {
+		this.items.value.sort((a, b) => (a.id > b.id ? -1 : a.id < b.id ? 1 : 0));
 		if (this.useShallowRef && trigger) triggerRef(this.items);
 	}
 
@@ -396,18 +456,21 @@ export class Paginator<
 	}
 
 	public enqueue(item: T): void {
+		if (this.items.value.some(x => x.id === item.id) || this.aheadQueue.some(x => x.id === item.id)) return;
 		this.aheadQueue.unshift(item);
 		if (this.aheadQueue.length > MAX_QUEUE_ITEMS) {
+			this.queuedAheadItemsDropped.value = true;
 			this.aheadQueue.pop();
 		}
 		this.queuedAheadItemsCount.value = this.aheadQueue.length;
 	}
 
-	public releaseQueue(): void {
+	public releaseQueue(options: { trim?: boolean } = {}): void {
 		if (this.aheadQueue.length === 0) return; // これやらないと余計なre-renderが走る
-		this.unshiftItems(this.aheadQueue);
+		this.unshiftItems(this.aheadQueue, options.trim ?? true);
 		this.aheadQueue = [];
 		this.queuedAheadItemsCount.value = 0;
+		this.queuedAheadItemsDropped.value = false;
 	}
 
 	public removeItem(id: string): void {

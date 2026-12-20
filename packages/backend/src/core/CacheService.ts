@@ -194,8 +194,9 @@ export class CacheService implements OnApplicationShutdown {
 					break;
 				}
 				case 'userTokenRegenerated': {
-					const user = await this.usersRepository.findOneByOrFail({ id: body.id }) as MiLocalUser;
+					// DB 取得を待つ間に旧 token で再接続されるのを防ぐため、先にキャッシュを外す。
 					this.localUserByNativeTokenCache.delete(body.oldToken);
+					const user = await this.usersRepository.findOneByOrFail({ id: body.id }) as MiLocalUser;
 					this.localUserByNativeTokenCache.set(body.newToken, user);
 					break;
 				}
@@ -204,6 +205,10 @@ export class CacheService implements OnApplicationShutdown {
 					if (follower) follower.followingCount++;
 					const followee = this.userByIdCache.get(body.followeeId);
 					if (followee) followee.followersCount++;
+					this.userFollowingsCache.delete(body.followerId);
+					break;
+				}
+				case 'unfollow': {
 					this.userFollowingsCache.delete(body.followerId);
 					break;
 				}

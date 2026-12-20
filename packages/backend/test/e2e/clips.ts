@@ -6,7 +6,7 @@
 process.env.NODE_ENV = 'test';
 
 import * as assert from 'assert';
-import { describe, beforeAll, beforeEach, afterEach, test } from 'vitest';
+import { describe, beforeAll, beforeEach, afterEach, test, vi } from 'vitest';
 import { DEFAULT_POLICIES } from '@/core/RoleService.js';
 import { api, ApiRequest, failedApiCall, hiddenNote, post, signup, successfulApiCall } from '../utils.js';
 import type * as Misskey from 'misskey-js';
@@ -24,6 +24,7 @@ describe('クリップ', () => {
 	let bobHomeNote: Misskey.entities.Note;
 	let bobFollowersNote: Misskey.entities.Note;
 	let bobSpecifiedNote: Misskey.entities.Note;
+	let bobSpecifiedMentionNote: Misskey.entities.Note;
 
 	const compareBy = <T extends { id: string }, >(selector: (s: T) => string = (s: T): string => s.id) => (a: T, b: T): number => {
 		return selector(a).localeCompare(selector(b));
@@ -129,6 +130,7 @@ describe('クリップ', () => {
 		bobHomeNote = await post(bob, { text: 'home only', visibility: 'home' });
 		bobFollowersNote = await post(bob, { text: 'followers only', visibility: 'followers' });
 		bobSpecifiedNote = await post(bob, { text: 'specified only', visibility: 'specified' });
+		bobSpecifiedMentionNote = await post(bob, { text: '@alice specified only', visibility: 'specified' });
 	}, 1000 * 60 * 2);
 
 	afterEach(async () => {
@@ -402,20 +404,30 @@ describe('クリップ', () => {
 		}
 	});
 
-	test.each([
-		{ label: '未認証', user: () => undefined },
-		{ label: '存在しないユーザーのもの', parameters: { userId: 'xxxxxxx' } },
-	])('の一覧は$labelでも取得できる', async ({ parameters, user }) => {
+	// fork仕様: users/clips は requireCredential のため未認証では取得できない (93edd472d9)
+	test('の一覧は未認証では取得できない', async () => {
+		await createMany({ isPublic: true });
+		await failedApiCall({
+			endpoint: 'users/clips',
+			parameters: { userId: alice.id },
+			user: undefined,
+		}, {
+			status: 401,
+			code: 'CREDENTIAL_REQUIRED',
+			id: '1384574d-a912-4b81-8601-c7b1c4085df1',
+		});
+	});
+
+	test('の一覧は存在しないユーザーのものでも取得できる', async () => {
 		const clips = await createMany({ isPublic: true });
 		const res = await usersClips({
-			userId: alice.id,
+			userId: 'xxxxxxx',
 			limit: clips.length,
-			...parameters,
 		}, {
-			user: (user ?? (() => alice))(),
+			user: alice,
 		});
 
-		// 未認証で見たときはisFavoritedは入らない
+		// 自分以外で見たときはisFavoritedは入らない
 		for (const clip of res) {
 			assert.strictEqual('isFavorited' in clip, false);
 		}
@@ -811,6 +823,42 @@ describe('クリップ', () => {
 			assert.deepStrictEqual(await notes({ clipId: aliceClip.id }), []);
 		});
 
+		test('に追加されていないノートは削除できず、clippedCount も減らない', async () => {
+			const showNote = async () => successfulApiCall({
+				endpoint: 'notes/show',
+				parameters: { noteId: aliceNote.id },
+				user: alice,
+			});
+			const clippedCountBefore = (await showNote()).clippedCount;
+			assert.ok(clippedCountBefore !== undefined);
+
+			await failedApiCall({
+				endpoint: 'clips/remove-note',
+				parameters: {
+					clipId: aliceClip.id,
+					noteId: aliceNote.id,
+				},
+				user: alice,
+			}, {
+				status: 400,
+				code: 'NO_SUCH_NOTE',
+				id: 'aff017de-190e-434b-893e-33a9ff5049d8',
+			});
+
+			// 誤って減算されていれば再追加後も +1 に届かず waitFor がタイムアウトする
+			await addNote({ clipId: aliceClip.id, noteId: aliceNote.id });
+			await vi.waitFor(async () => {
+				assert.strictEqual((await showNote()).clippedCount, clippedCountBefore + 1);
+			});
+
+			await removeNote({ clipId: aliceClip.id, noteId: aliceNote.id });
+			await vi.waitFor(async () => {
+				assert.strictEqual((await showNote()).clippedCount, clippedCountBefore);
+			});
+
+			assert.deepStrictEqual(await notes({ clipId: aliceClip.id }), []);
+		});
+
 		test.each([
 			{ label: 'clipId未指定', parameters: { clipId: undefined } },
 			{ label: 'noteId未指定', parameters: { noteId: undefined } },
@@ -844,7 +892,7 @@ describe('クリップ', () => {
 		}));
 
 		test('を取得できる。', async () => {
-			const noteList = sampleNotes();
+			const noteList = [...sampleNotes(), bobSpecifiedMentionNote];
 			for (const note of noteList) {
 				await addNote({ clipId: aliceClip.id, noteId: note.id });
 			}
@@ -852,7 +900,7 @@ describe('クリップ', () => {
 			const res = await notes({ clipId: aliceClip.id });
 
 			// 自分のノートは非公開でも入れられるし、見える
-			// 他人の非公開ノートは入れられるけど、除外される
+			// 他人の非公開ノートは入れられるけど、除外される (メンションされていても指定されていない specified ノートを含む)
 			const expects = [
 				aliceNote, aliceHomeNote, aliceFollowersNote, aliceSpecifiedNote,
 				bobNote, bobHomeNote,
@@ -902,7 +950,87 @@ describe('クリップ', () => {
 				expects.sort(compareBy(s => s.id)).map(x => x.id));
 		});
 
+		test('検索で時限非公開ノートが limit を消費せず、後続の一致ノートを返す。', async () => {
+			const hiddenAuthor = await signup({ username: 'hiddenAuthor' });
+			const hiddenBefore = Math.floor(Date.now() / 1000) + 3600;
+			await api('i/update', { makeNotesHiddenBefore: hiddenBefore }, hiddenAuthor);
+			await vi.waitFor(async () => {
+				const me = await api('i', {}, hiddenAuthor);
+				assert.strictEqual(me.body.makeNotesHiddenBefore, hiddenBefore);
+			});
+			const visibleMatch = await post(alice, { text: 'needle visible' });
+			const hiddenMatch = await post(hiddenAuthor, { text: 'needle hidden' });
+			const publicClip = await create({ isPublic: true });
+
+			await addNote({ clipId: publicClip.id, noteId: visibleMatch.id });
+			await addNote({ clipId: publicClip.id, noteId: hiddenMatch.id });
+
+			// 投稿者設定のキャッシュ無効化はRedis経由なので、反映を待ってから確認する
+			await vi.waitFor(async () => {
+				const res = await notes({
+					clipId: publicClip.id,
+					search: 'needle',
+					limit: 1,
+				}, { user: bob });
+
+				assert.deepStrictEqual(res.map(x => x.id), [visibleMatch.id]);
+			});
+		});
+
+		test('検索で時限非公開設定のある可視ノートを返せる。', async () => {
+			const timeLimitedAuthor = await signup({ username: 'timeLimitedAuthor' });
+			const hiddenBefore = -60 * 60 * 24 * 365;
+			await api('i/update', { makeNotesHiddenBefore: hiddenBefore }, timeLimitedAuthor);
+			await vi.waitFor(async () => {
+				const me = await api('i', {}, timeLimitedAuthor);
+				assert.strictEqual(me.body.makeNotesHiddenBefore, hiddenBefore);
+			});
+			const visibleMatch = await post(timeLimitedAuthor, { text: 'needle temporal visible' });
+			const publicClip = await create({ isPublic: true });
+
+			await addNote({ clipId: publicClip.id, noteId: visibleMatch.id });
+
+			const res = await notes({
+				clipId: publicClip.id,
+				search: 'needle temporal',
+				limit: 1,
+			}, { user: bob });
+
+			assert.deepStrictEqual(res.map(x => x.id), [visibleMatch.id]);
+		});
+
 		test.todo('Remoteのノートもクリップできる。どうテストしよう？');
+
+		test('notes/clips は自分のPrivateなクリップを含め、他人にはPublicなクリップのみ返す。', async () => {
+			const alicePrivateClip = await create({ isPublic: false });
+			await addNote({ clipId: alicePrivateClip.id, noteId: aliceNote.id });
+			const bobPublicClip = await create({ isPublic: true }, { user: bob });
+			await addNote({ clipId: bobPublicClip.id, noteId: aliceNote.id }, { user: bob });
+
+			const own = await successfulApiCall({
+				endpoint: 'notes/clips',
+				parameters: { noteId: aliceNote.id },
+				user: alice,
+			});
+			assert.ok(own.some(clip => clip.id === alicePrivateClip.id));
+			assert.ok(own.some(clip => clip.id === bobPublicClip.id));
+
+			const other = await successfulApiCall({
+				endpoint: 'notes/clips',
+				parameters: { noteId: aliceNote.id },
+				user: bob,
+			});
+			assert.ok(!other.some(clip => clip.id === alicePrivateClip.id));
+			assert.ok(other.some(clip => clip.id === bobPublicClip.id));
+
+			const anonymous = await successfulApiCall({
+				endpoint: 'notes/clips',
+				parameters: { noteId: aliceNote.id },
+				user: undefined,
+			});
+			assert.ok(!anonymous.some(clip => clip.id === alicePrivateClip.id));
+			assert.ok(anonymous.some(clip => clip.id === bobPublicClip.id));
+		});
 
 		test('は他人のPublicなクリップからも取得できる。', async () => {
 			const bobClip = await create({ isPublic: true }, { user: bob } );

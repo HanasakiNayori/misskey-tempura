@@ -3,18 +3,26 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import ms from 'ms';
 import { Injectable } from '@nestjs/common';
 import { Endpoint } from '@/server/api/endpoint-base.js';
 import { SearchService } from '@/core/SearchService.js';
 import { NoteEntityService } from '@/core/entities/NoteEntityService.js';
 import { RoleService } from '@/core/RoleService.js';
 import { IdService } from '@/core/IdService.js';
+import { TIMELINE_SCAN_BUDGET, scanIdOrderedWindow } from '@/misc/timeline-cursor.js';
+import type { Packed } from '@/misc/json-schema.js';
 import { ApiError } from '../../error.js';
 
 export const meta = {
 	tags: ['notes'],
 
 	requireCredential: false,
+
+	limit: {
+		duration: ms('1min'),
+		max: 30,
+	},
 
 	res: {
 		type: 'array',
@@ -88,9 +96,34 @@ export const paramDef = {
 			items: { type: 'string' },
 			default: [],
 		},
+		advancedSyntax: {
+			type: 'boolean',
+			default: false,
+		},
 	},
 	required: [],
 } as const;
+
+// Keep balanced groups (including their operator prefix) together in advanced OR searches.
+function splitGroupedTerms(query: string): string[] {
+	const terms: string[] = [];
+	let depth = 0;
+	let start = 0;
+	for (let i = 0; i < query.length; i++) {
+		if (query[i] === '(') depth++;
+		if (query[i] === ')') {
+			if (depth === 0) return query.split(/\s+/);
+			depth--;
+		}
+		if (depth === 0 && /\s/.test(query[i])) {
+			terms.push(query.slice(start, i));
+			start = i + 1;
+		}
+	}
+	if (depth !== 0) return query.split(/\s+/);
+	terms.push(query.slice(start));
+	return terms;
+}
 
 // TODO: ロジックをサービスに切り出す
 
@@ -114,9 +147,10 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			// 検索クエリの構築
 			let searchQuery = ps.query;
 
-			// 複数の検索語がある場合
+			// 複数の検索語がある場合 (全角スペースなどの空白類でも区切る)
 			if (ps.query) {
-				const terms = ps.query.split(' ').map((term: string) => {
+				const rawTerms = ps.advancedSyntax && ps.searchOperator === 'or' ? splitGroupedTerms(ps.query) : ps.query.split(/\s+/);
+				const terms = rawTerms.map((term: string) => {
 					// URLエンコードされた文字列のみをデコード
 					try {
 						return decodeURIComponent(term).trim();
@@ -136,7 +170,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				}
 			}
 
-			const notes = await this.searchService.searchNote(searchQuery, me, {
+			const searchOpts = {
 				userId: ps.userId,
 				channelId: ps.channelId,
 				host: ps.host,
@@ -147,17 +181,61 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				hasPoll: ps.hasPoll,
 				searchOperator: ps.searchOperator,
 				excludeWords: ps.excludeWords,
-				sinceDate: ps.sinceDate,
-				untilDate: ps.untilDate,
 				rangeStartAt: ps.rangeStartAt,
 				rangeEndAt: ps.rangeEndAt,
-			}, {
-				untilId: untilId,
-				sinceId: sinceId,
-				limit: ps.limit,
+				advancedSyntax: ps.advancedSyntax,
+			};
+			const batchSize = Math.min(100, Math.max(ps.limit * 2, 20));
+
+			if (this.searchService.usesMeilisearch()) {
+				const scanCursor = { offset: 0 };
+				const items: Packed<'Note'>[] = [];
+				const seenNoteIds = new Set<Packed<'Note'>['id']>();
+
+				while (items.length < ps.limit) {
+					const notes = await this.searchService.searchNote(searchQuery, me, searchOpts, {
+						untilId,
+						sinceId,
+						limit: batchSize,
+						scanCursor,
+					});
+					if (notes.length === 0) break;
+
+					const packedNotes = await this.noteEntityService.packMany(notes, me);
+					for (const note of packedNotes) {
+						if (items.length >= ps.limit) break;
+						if (note.isHidden !== true && !seenNoteIds.has(note.id)) {
+							seenNoteIds.add(note.id);
+							items.push(note);
+						}
+					}
+
+					if (notes.length < batchSize) break;
+				}
+
+				return items;
+			}
+
+			const scan = await scanIdOrderedWindow({
+				ascending: sinceId != null && untilId == null,
+				sinceId,
+				untilId,
+				targetCount: ps.limit,
+				batchSize,
+				scanLimit: TIMELINE_SCAN_BUDGET,
+				fetchBatch: window => this.searchService.searchNote(searchQuery, me, searchOpts, {
+					untilId: window.untilId,
+					sinceId: window.sinceId,
+					limit: window.limit,
+				}),
+				getId: note => note.id,
+				selectBatch: async batch => {
+					const packedNotes = await this.noteEntityService.packMany(batch, me);
+					return packedNotes.filter(note => note.isHidden !== true);
+				},
 			});
 
-			return await this.noteEntityService.packMany(notes, me);
+			return scan.items;
 		});
 	}
 }

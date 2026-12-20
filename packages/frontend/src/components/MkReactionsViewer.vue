@@ -23,6 +23,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 		:note="props.note"
 		:noteId="props.noteId"
 		:myReaction="props.myReaction"
+		:myReactions="props.myReactions"
 		@reactionToggled="onMockToggleReaction"
 	/>
 	<slot v-if="hasMoreReactions" name="more"></slot>
@@ -31,15 +32,18 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <script lang="ts" setup>
 import * as Misskey from 'misskey-js';
-import { inject, watch, ref, computed } from 'vue';
+import { inject, watch, ref, computed, onBeforeUnmount } from 'vue';
 import { TransitionGroup } from 'vue';
 import { isSupportedEmoji } from '@@/js/emojilist.js';
+import { getEmojiNameFromReaction, isLocalCustomEmojiReaction } from '@@/js/emoji-name.js';
 import XReaction from '@/components/MkReactionsViewer.reaction.vue';
 import { $i } from '@/i.js';
 import { prefer } from '@/preferences.js';
 import { customEmojisMap } from '@/custom-emojis.js';
 import { DI } from '@/di.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
+import { useGlobalEvent } from '@/events.js';
+import { noteEvents } from '@/utility/note-events.js';
 
 const props = withDefaults(defineProps<{
 	note: Misskey.entities.Note;
@@ -47,6 +51,7 @@ const props = withDefaults(defineProps<{
 	reactions: Misskey.entities.Note['reactions'];
 	reactionEmojis: Misskey.entities.Note['reactionEmojis'];
 	myReaction: Misskey.entities.Note['myReaction'];
+	myReactions?: Misskey.entities.Note['myReactions'];
 	maxNumber?: number;
 }>(), {
 	maxNumber: Infinity,
@@ -63,6 +68,44 @@ const initialReactions = ref(new Set<string>());
 const _reactions = ref<[string, number][]>([]);
 const hasMoreReactions = ref(false);
 const visibleReactions = ref<Set<string> | null>(null);
+let visibilityRevision = 0;
+let visibilityResultsNoteId: string | null = null;
+const reactionVisibilityResults = new Map<string, { count: number; visible: boolean }>();
+
+function normalizeVisibilityReaction(reaction: string): string {
+	let normalizedName = reaction.replace(/^:(\w+):$/, ':$1@.:');
+	normalizedName = normalizedName.match('\u200d') ? normalizedName : normalizedName.replace(/\ufe0f/g, '');
+	return normalizedName;
+}
+
+function invalidateReactionVisibility(ctx: { reaction: string }): void {
+	reactionVisibilityResults.delete(ctx.reaction);
+	reactionVisibilityResults.delete(normalizeVisibilityReaction(ctx.reaction));
+}
+
+function onFetchedDiff(): void {
+	reactionVisibilityResults.clear();
+	updateVisibility();
+}
+
+let reactionEventsNoteId = props.noteId;
+noteEvents.on(`reacted:${reactionEventsNoteId}`, invalidateReactionVisibility);
+noteEvents.on(`unreacted:${reactionEventsNoteId}`, invalidateReactionVisibility);
+noteEvents.on(`diffFetched:${reactionEventsNoteId}`, onFetchedDiff);
+watch(() => props.noteId, (noteId, previousNoteId) => {
+	noteEvents.off(`reacted:${previousNoteId}`, invalidateReactionVisibility);
+	noteEvents.off(`unreacted:${previousNoteId}`, invalidateReactionVisibility);
+	noteEvents.off(`diffFetched:${previousNoteId}`, onFetchedDiff);
+	reactionEventsNoteId = noteId;
+	noteEvents.on(`reacted:${reactionEventsNoteId}`, invalidateReactionVisibility);
+	noteEvents.on(`unreacted:${reactionEventsNoteId}`, invalidateReactionVisibility);
+	noteEvents.on(`diffFetched:${reactionEventsNoteId}`, onFetchedDiff);
+});
+onBeforeUnmount(() => {
+	noteEvents.off(`reacted:${reactionEventsNoteId}`, invalidateReactionVisibility);
+	noteEvents.off(`unreacted:${reactionEventsNoteId}`, invalidateReactionVisibility);
+	noteEvents.off(`diffFetched:${reactionEventsNoteId}`, onFetchedDiff);
+});
 
 const filteredReactions = computed(() => {
 	if (visibleReactions.value == null) {
@@ -73,37 +116,51 @@ const filteredReactions = computed(() => {
 });
 
 async function updateVisibility() {
+	const revision = ++visibilityRevision;
 	if (!prefer.s.reactionChecksMuting) {
 		visibleReactions.value = new Set(Object.keys(props.reactions));
 		return;
 	}
 
-	try {
-		const reactionTypes = Object.keys(props.reactions);
-		const promises = reactionTypes.map(type =>
-			misskeyApi('notes/reactions', {
-				noteId: props.noteId,
-				type: type,
-				limit: 1,
-			}),
-		);
-
-		const results = await Promise.all(promises);
-
-		const visible = new Set<string>();
-		for (let i = 0; i < results.length; i++) {
-			const users = results[i];
-			if (users.length > 0) {
-				visible.add(reactionTypes[i]);
-			}
-		}
-		visibleReactions.value = visible;
-	} catch (error) {
-		console.error(error);
-		// フォールバックとして全て表示
-		visibleReactions.value = new Set(Object.keys(props.reactions));
+	if (visibilityResultsNoteId !== props.noteId) {
+		visibilityResultsNoteId = props.noteId;
+		reactionVisibilityResults.clear();
 	}
+
+	const reactionTypes = Object.keys(props.reactions).filter(type => props.reactions[type] > 0);
+	for (const type of [...reactionVisibilityResults.keys()]) {
+		if (!reactionTypes.includes(type)) reactionVisibilityResults.delete(type);
+	}
+	const results = await Promise.all(reactionTypes.map(async type => {
+		const count = props.reactions[type];
+		const cached = reactionVisibilityResults.get(type);
+		if (cached?.count === count) return cached.visible;
+		try {
+			const reactions = await misskeyApi('notes/reactions', {
+				noteId: props.noteId,
+				type,
+				limit: 1,
+			});
+			const visible = reactions.length > 0;
+			reactionVisibilityResults.set(type, { count, visible });
+			return visible;
+		} catch (error) {
+			console.error(error);
+			// 取得失敗で確認済みの非表示状態まで戻さない。未確認の種類だけ従来どおり表示側に倒す。
+			return cached?.visible ?? true;
+		}
+	}));
+	if (revision === visibilityRevision) visibleReactions.value = new Set(reactionTypes.filter((_, i) => results[i]));
 }
+
+watch([() => props.noteId, () => prefer.s.reactionChecksMuting], () => {
+	updateVisibility();
+});
+
+useGlobalEvent('userRelationsChanged', () => {
+	reactionVisibilityResults.clear();
+	updateVisibility();
+});
 
 function onMockToggleReaction(emoji: string, count: number) {
 	if (!mock) return;
@@ -117,7 +174,9 @@ function onMockToggleReaction(emoji: string, count: number) {
 function canReact(reaction: string) {
 	if (!$i) return false;
 	// TODO: CheckPermissions
-	return !reaction.match(/@\w/) && (customEmojisMap.has(reaction) || isSupportedEmoji(reaction));
+	return isLocalCustomEmojiReaction(reaction)
+		? customEmojisMap.has(getEmojiNameFromReaction(reaction))
+		: isSupportedEmoji(reaction);
 }
 
 let isInitialReactionSet = false;
@@ -127,11 +186,7 @@ watch(() => props.reactions, (newSource) => {
 		initialReactions.value = new Set(Object.keys(newSource));
 		isInitialReactionSet = true;
 	}
-	if (Object.keys(newSource).length > 0) {
-		updateVisibility();
-	} else {
-		visibleReactions.value = new Set();
-	}
+	updateVisibility();
 
 	let newReactions: [string, number][] = [];
 	hasMoreReactions.value = Object.keys(newSource).length > props.maxNumber;
@@ -156,8 +211,11 @@ watch(() => props.reactions, (newSource) => {
 
 	newReactions = [...existingReactions, ...sortedNew].slice(0, props.maxNumber);
 
-	if (props.myReaction && !newReactions.map(([x]) => x).includes(props.myReaction)) {
-		newReactions.push([props.myReaction, newSource[props.myReaction]]);
+	const myReactions = props.myReactions ?? (props.myReaction ? [props.myReaction] : []);
+	for (const myReaction of myReactions) {
+		if (!newReactions.some(([x]) => x === myReaction)) {
+			newReactions.push([myReaction, newSource[myReaction]]);
+		}
 	}
 
 	_reactions.value = newReactions;

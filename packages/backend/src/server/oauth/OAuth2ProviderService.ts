@@ -5,7 +5,7 @@
 
 import dns from 'node:dns/promises';
 import { Inject, Injectable, OnApplicationShutdown } from '@nestjs/common';
-import * as htmlParser from 'node-html-parser';
+import type * as htmlParser from 'node-html-parser';
 import httpLinkHeader from 'http-link-header';
 import ipaddr from 'ipaddr.js';
 import fastifyCors from '@fastify/cors';
@@ -25,6 +25,7 @@ import { HttpRequestService } from '@/core/HttpRequestService.js';
 import type { Config } from '@/config.js';
 import { DI } from '@/di-symbols.js';
 import { bindThis } from '@/decorators.js';
+import { RateLimiterService } from '@/server/api/RateLimiterService.js';
 import type { AccessTokensRepository, UsersRepository } from '@/models/_.js';
 import { IdService } from '@/core/IdService.js';
 import { CacheService } from '@/core/CacheService.js';
@@ -33,6 +34,7 @@ import { MemoryKVCache } from '@/misc/cache.js';
 import { LoggerService } from '@/core/LoggerService.js';
 import Logger from '@/logger.js';
 import { StatusError } from '@/misc/status-error.js';
+import { parseUntrustedHtml, UNTRUSTED_HTML_MAX_LENGTH } from '@/misc/parse-untrusted-html.js';
 import { HtmlTemplateService } from '@/server/web/HtmlTemplateService.js';
 import { OAuthPage } from '@/server/web/views/oauth.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
@@ -169,7 +171,9 @@ function parseMicroformats(doc: htmlParser.HTMLElement, baseUrl: string, id: str
 
 async function discoverClientInformation(logger: Logger, httpRequestService: HttpRequestService, id: string): Promise<ClientInformation> {
 	try {
-		const res = await httpRequestService.send(id);
+		const res = await httpRequestService.send(id, {
+			size: UNTRUSTED_HTML_MAX_LENGTH,
+		});
 
 		const redirectUris: string[] = [];
 		let name = id;
@@ -235,7 +239,7 @@ async function discoverClientInformation(logger: Logger, httpRequestService: Htt
 			// and if there is an [h-app] with a url property matching the client_id URL,
 			// then it should use the name and icon and display them on the authorization prompt."
 			const text = await res.text();
-			const doc = htmlParser.parse(`<div>${text}</div>`);
+			const doc = parseUntrustedHtml(`<div>${text}</div>`);
 
 			redirectUris.push(...[...doc.querySelectorAll('link[rel=redirect_uri][href]')].map(el => el.attributes.href));
 
@@ -412,10 +416,12 @@ export class OAuth2ProviderService implements OnApplicationShutdown {
 		private httpRequestService: HttpRequestService,
 		private cacheService: CacheService,
 		private htmlTemplateService: HtmlTemplateService,
+		private rateLimiterService: RateLimiterService,
 		loggerService: LoggerService,
 	) {
-		this.#authorizationTransactionCache = new MemoryKVCache<AuthorizationTransaction>(1000 * 60 * 5);
-		this.#grantCodeCache = new MemoryKVCache<AuthorizationCodeGrant>(1000 * 60 * 5);
+		// 認可リクエストは無認証でエントリを作成できるため、エントリ数上限を設けてメモリ消費を抑える
+		this.#authorizationTransactionCache = new MemoryKVCache<AuthorizationTransaction>(1000 * 60 * 5, 1000);
+		this.#grantCodeCache = new MemoryKVCache<AuthorizationCodeGrant>(1000 * 60 * 5, 1000);
 		this.#logger = loggerService.getLogger('oauth');
 	}
 
@@ -536,7 +542,28 @@ export class OAuth2ProviderService implements OnApplicationShutdown {
 	public async createServer(fastify: FastifyInstance): Promise<void> {
 		registerFormBodyParser(fastify);
 
+		fastify.addHook('onRequest', (request, reply, done) => {
+			// クリックジャッキング防止のためiFrameの中に入れられないようにする
+			reply.header('X-Frame-Options', 'DENY');
+			reply.header('Content-Security-Policy', "frame-ancestors 'none'");
+			done();
+		});
+
 		fastify.get('/authorize', async (request, reply) => {
+			// 未認証で呼べるため、短時間の連打で認可トランザクションのキャッシュを
+			// 満杯にして正規の保留中トランザクションを追い出せないよう回数を制限する
+			const limited = await this.rateLimiterService.limit({
+				key: 'oauth:authorize',
+				duration: 1000 * 60 * 60,
+				max: 60,
+				minInterval: 1000 * 3,
+			}, request.ip);
+			if (limited != null) {
+				reply.code(429);
+				reply.header('Retry-After', Math.max(1, Math.ceil((limited.info.resetMs - Date.now()) / 1000)).toString());
+				return;
+			}
+
 			let validatedRedirectUri: string | undefined;
 			let state: string | undefined;
 

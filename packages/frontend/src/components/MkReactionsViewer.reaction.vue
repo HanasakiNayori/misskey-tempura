@@ -8,11 +8,11 @@ SPDX-License-Identifier: AGPL-3.0-only
 	ref="buttonEl"
 	v-ripple="canToggle"
 	class="_button"
-	:class="[$style.root, { [$style.reacted]: myReaction == reaction, [$style.canToggle]: (isLocal && canToggle), [$style.canToggleFallback]: props.reaction.includes('@'), [$style.small]: prefer.s.reactionsDisplaySize === 'small', [$style.large]: prefer.s.reactionsDisplaySize === 'large' }]"
+	:class="[$style.root, { [$style.reacted]: isReacted, [$style.canToggle]: (isLocal && canToggle), [$style.canToggleFallback]: props.reaction.includes('@'), [$style.small]: prefer.s.reactionsDisplaySize === 'small', [$style.large]: prefer.s.reactionsDisplaySize === 'large' }]"
 	@click="toggleReaction()"
 	@contextmenu.prevent.stop="menu"
 >
-	<MkReactionIcon style="pointer-events: none;" :class="prefer.s.limitWidthOfReaction ? $style.limitWidth : ''" :reaction="reaction" :emojiUrl="reactionEmojis[reaction.substring(1, reaction.length - 1)]"/>
+	<MkReactionIcon style="pointer-events: none;" :class="prefer.s.limitWidthOfReaction ? $style.limitWidth : ''" :reaction="reaction" :emojiUrl="reactionEmojis[emojiName]"/>
 	<span v-if="!hideReactionCount" :class="$style.count">{{ count }}</span>
 </button>
 </template>
@@ -21,6 +21,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 import { computed, inject, onMounted, useTemplateRef, watch } from 'vue';
 import * as Misskey from 'misskey-js';
 import { getUnicodeEmojiOrNull } from '@@/js/emojilist.js';
+import { getEmojiNameFromReaction, isLocalCustomEmojiReaction, normalizeReactionForCompare } from '@@/js/emoji-name.js';
 import MkCustomEmojiDetailedDialog from './MkCustomEmojiDetailedDialog.vue';
 import type { MenuItem } from '@/types/menu';
 import XDetails from '@/components/MkReactionsViewer.details.vue';
@@ -36,12 +37,10 @@ import { checkReactionPermissions } from '@/utility/check-reaction-permissions.j
 import { customEmojisMap } from '@/custom-emojis.js';
 import { prefer } from '@/preferences.js';
 import { DI } from '@/di.js';
-import { noteEvents } from '@/composables/use-note-capture.js';
+import { noteEvents } from '@/utility/note-events.js';
 import { mute as muteEmoji, unmute as unmuteEmoji, checkMuted as isEmojiMuted } from '@/utility/emoji-mute.js';
 import { addToEmojiPalette } from '@/utility/emoji-palette.js';
 import { haptic } from '@/utility/haptic.js';
-
-const reactionChecksMuting = prefer.s.reactionChecksMuting;
 
 const props = defineProps<{
 	note: Misskey.entities.Note;
@@ -49,6 +48,7 @@ const props = defineProps<{
 	reaction: string;
 	reactionEmojis: Misskey.entities.Note['reactionEmojis'];
 	myReaction: Misskey.entities.Note['myReaction'];
+	myReactions?: Misskey.entities.Note['myReactions'];
 	count: number;
 	isInitial: boolean;
 }>();
@@ -61,7 +61,9 @@ const emit = defineEmits<{
 
 const buttonEl = useTemplateRef('buttonEl');
 
-const emojiName = computed(() => props.reaction.replace(/:/g, '').replace(/@\./, ''));
+const emojiName = computed(() => getEmojiNameFromReaction(props.reaction));
+
+const isLocalCustomEmoji = computed(() => isLocalCustomEmojiReaction(props.reaction));
 
 function getReactionName(reaction: string, formated = false) {
 	const r = reaction.replace(/:/g, '').replace(/@.*/, '');
@@ -71,16 +73,22 @@ function getReactionName(reaction: string, formated = false) {
 const isLocal = computed(() => !props.reaction.match(/@\w/));
 const isAvailable = computed(() => isLocal.value ? true : customEmojisMap.has(getReactionName(props.reaction)));
 
+const isReacted = computed(() => {
+	const myReactions = props.myReactions ?? (props.myReaction ? [props.myReaction] : []);
+	return myReactions.some(myReaction => normalizeReactionForCompare(myReaction) === normalizeReactionForCompare(props.reaction));
+});
+
 const canToggle = computed(() => {
 	if ($i == null) return false;
+	if (isReacted.value) return true;
 	const emoji = customEmojisMap.get(emojiName.value) ?? getUnicodeEmojiOrNull(props.reaction);
 	const permissionTarget = emoji ?? props.reaction;
 	if (!checkReactionPermissions($i, props.note, permissionTarget)) return false;
 
 	return emoji != null || !isLocal.value;
 });
+
 const canGetInfo = computed(() => props.reaction.includes(':'));
-const isLocalCustomEmoji = props.reaction[0] === ':' && props.reaction.includes('@.');
 
 const plainReaction = computed(() => customEmojisMap.has(emojiName.value) ? getReactionName(props.reaction, true) : props.reaction);
 
@@ -94,34 +102,39 @@ const hideReactionCount = computed(() => {
 	}
 });
 
+function emitReacted(userId: Misskey.entities.User['id']) {
+	let emoji: { name: string; url: string } | undefined;
+	if (isLocal.value) {
+		emoji = customEmojisMap.get(emojiName.value);
+		if (emoji == null && getUnicodeEmojiOrNull(props.reaction) == null) return;
+	} else {
+		// ローカルに無いリモート絵文字はノートに付いている絵文字情報を使う
+		const name = props.reaction.replace(/^:|:$/g, '');
+		const url = props.reactionEmojis[name];
+		if (url == null) return;
+		emoji = { name, url };
+	}
+
+	noteEvents.emit(`reacted:${props.noteId}`, {
+		userId,
+		reaction: props.reaction,
+		emoji,
+	});
+}
+
 async function toggleReaction() {
 	if (!canToggle.value) return;
 	if ($i == null) return;
 
 	const me = $i;
-
 	const reaction = getReactionName(props.reaction, true);
-	const oldReaction = props.myReaction ? getReactionName(props.myReaction, true) : null;
 
-	if (prefer.s.enableReactionConfirm && !oldReaction) {
-		const confirm = await os.confirm({
-			type: 'info',
-			text: i18n.ts.addReactionConfirm,
-		});
-		if (confirm.canceled) return;
-	}
-
-	if (oldReaction) {
+	if (isReacted.value) {
 		const confirm = await os.confirm({
 			type: 'warning',
-			text: oldReaction !== reaction ? i18n.ts.changeReactionConfirm : i18n.ts.cancelReactionConfirm,
+			text: i18n.ts.cancelReactionConfirm,
 		});
 		if (confirm.canceled) return;
-
-		if (oldReaction !== reaction) {
-			sound.playMisskeySfx('reaction');
-			haptic();
-		}
 
 		if (mock) {
 			emit('reactionToggled', reaction, (props.count - 1));
@@ -130,36 +143,25 @@ async function toggleReaction() {
 
 		misskeyApi('notes/reactions/delete', {
 			noteId: props.noteId,
+			reaction: props.reaction,
 		}).then(() => {
 			noteEvents.emit(`unreacted:${props.noteId}`, {
 				userId: me.id,
-				reaction: oldReaction,
+				reaction: props.reaction,
 			});
-			if (oldReaction !== reaction) {
-				misskeyApi('notes/reactions/create', {
-					noteId: props.noteId,
-					reaction: reaction,
-				}).then(() => {
-					const emoji = customEmojisMap.get(emojiName.value);
-					if (emoji == null && getUnicodeEmojiOrNull(props.reaction) == null) {
-						return;
-					}
-					noteEvents.emit(`reacted:${props.noteId}`, {
-						userId: me.id,
-						reaction: props.reaction,
-						emoji: emoji,
-					});
-				});
-			}
 		});
 	} else {
-		// enableReactionConfirmが有効な場合は上部で既に確認済みなので、confirmOnReactのみチェック
-		if (!prefer.s.enableReactionConfirm && prefer.s.confirmOnReact) {
+		if (prefer.s.enableReactionConfirm) {
+			const confirm = await os.confirm({
+				type: 'info',
+				text: i18n.ts.addReactionConfirm,
+			});
+			if (confirm.canceled) return;
+		} else if (prefer.s.confirmOnReact) {
 			const confirm = await os.confirm({
 				type: 'question',
 				text: i18n.tsx.reactAreYouSure({ emoji: props.reaction.replace('@.', '') }),
 			});
-
 			if (confirm.canceled) return;
 		}
 
@@ -175,35 +177,22 @@ async function toggleReaction() {
 			noteId: props.noteId,
 			reaction: props.reaction,
 		}).then(() => {
-			const emoji = customEmojisMap.get(emojiName.value);
-			if (emoji == null && getUnicodeEmojiOrNull(props.reaction) == null) {
-				return;
-			}
-
-			noteEvents.emit(`reacted:${props.noteId}`, {
-				userId: me.id,
-				reaction: props.reaction,
-				emoji: emoji,
-			});
+			emitReacted(me.id);
 		});
-		// TODO: 上位コンポーネントでやる
-		//if (props.note.text && props.note.text.length > 100 && (Date.now() - new Date(props.note.createdAt).getTime() < 1000 * 3)) {
-		//	claimAchievement('reactWithoutRead');
-		//}
 	}
 }
 
 async function menu(ev: PointerEvent) {
 	let menuItems: MenuItem[] = [];
 
-	if (canGetInfo.value) {
+	if (isLocalCustomEmoji.value) {
 		menuItems.push({
 			text: i18n.ts.info,
 			icon: 'ti ti-info-circle',
 			action: async () => {
 				const { dispose } = os.popup(MkCustomEmojiDetailedDialog, {
 					emoji: await misskeyApiGet('emoji', {
-						name: props.reaction.replace(/:/g, '').replace(/@\./, ''),
+						name: emojiName.value,
 					}),
 				}, {
 					closed: () => dispose(),
@@ -219,7 +208,7 @@ async function menu(ev: PointerEvent) {
 			action: () => {
 				os.confirm({
 					type: 'question',
-					title: i18n.tsx.unmuteX({ x: isLocalCustomEmoji ? `:${emojiName.value}:` : props.reaction }),
+					title: i18n.tsx.unmuteX({ x: isLocalCustomEmoji.value ? `:${emojiName.value}:` : props.reaction }),
 				}).then(({ canceled }) => {
 					if (canceled) return;
 					unmuteEmoji(props.reaction);
@@ -233,7 +222,7 @@ async function menu(ev: PointerEvent) {
 			action: () => {
 				os.confirm({
 					type: 'question',
-					title: i18n.tsx.muteX({ x: isLocalCustomEmoji ? `:${emojiName.value}:` : props.reaction }),
+					title: i18n.tsx.muteX({ x: isLocalCustomEmoji.value ? `:${emojiName.value}:` : props.reaction }),
 				}).then(({ canceled }) => {
 					if (canceled) return;
 					muteEmoji(props.reaction);
@@ -247,7 +236,7 @@ async function menu(ev: PointerEvent) {
 			text: i18n.ts.addToEmojiPalette,
 			icon: 'ti ti-palette',
 			action: () => {
-				addToEmojiPalette(isLocalCustomEmoji ? `:${emojiName.value}:` : props.reaction);
+				addToEmojiPalette(isLocalCustomEmoji.value ? `:${emojiName.value}:` : props.reaction);
 			},
 		});
 	}
@@ -278,13 +267,10 @@ if (!mock) {
 	useTooltip(buttonEl, async (showing) => {
 		if (buttonEl.value == null) return;
 
-	const useGet = !reactionChecksMuting;
-		const apiCall = useGet ? misskeyApiGet : misskeyApi;
-		const reactions = !prefer.s.hideReactionUsers ? await apiCall('notes/reactions', {
+		const reactions = !prefer.s.hideReactionUsers ? await misskeyApi('notes/reactions', {
 			noteId: props.noteId,
 			type: props.reaction,
 			limit: 10,
-			_cacheKey_: props.count,
 		}) : [];
 
 		const users = reactions.map(x => x.user);

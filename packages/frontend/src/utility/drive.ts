@@ -73,9 +73,18 @@ export function uploadFile(file: File | Blob, options: {
 	// Use multipart upload for large files (if the browser supports it)
 	// Cloudflare has a 100MB limit, so we'll use multipart for anything over 95MB to be safe
 	if (file instanceof File && file.size > 95 * 1024 * 1024 && canUseMultipartUpload()) {
-		uploadFileMultipart(file, options.folderId, options.name ?? file.name, options.onProgress)
+		uploadFileMultipart(file, {
+			folderId: options.folderId,
+			name: options.name ?? file.name,
+			onProgress: options.onProgress,
+			isSensitive: options.isSensitive,
+			caption: options.caption,
+			signal,
+		})
 			.then(resolve)
-			.catch(reject);
+			.catch(err => {
+				reject(signal.aborted ? new UploadAbortedError() : err);
+			});
 		return; // Prevent standard XHR logic from running for multipart uploads
 	}
 
@@ -111,6 +120,12 @@ export function uploadFile(file: File | Blob, options: {
 							type: 'error',
 							title: i18n.ts.failedToUpload,
 							text: i18n.ts.cannotUploadBecauseUnallowedFileType,
+						});
+					} else if (res.error?.id === 'b9adda75-abe9-4c6d-bf12-b5575833960d') {
+						os.alert({
+							type: 'error',
+							title: i18n.ts.failedToUpload,
+							text: i18n.ts.cannotUploadBecauseNoSuchFolder,
 						});
 					} else {
 						os.alert({
@@ -189,11 +204,13 @@ export function chooseFileFromPcAndUpload(
 
 export function chooseDriveFile(options: {
 	multiple?: boolean;
+	excludeSensitive?: boolean;
 } = {}): Promise<Misskey.entities.DriveFile[]> {
 	return new Promise((resolve, rej) => {
 		let dispose: () => void;
 		os.popupAsyncWithDialog(import('@/components/MkDriveFileSelectDialog.vue').then(x => x.default), {
 			multiple: options.multiple ?? false,
+			excludeSensitive: options.excludeSensitive ?? false,
 		}, {
 			done: files => {
 				if (files) {

@@ -341,50 +341,8 @@ function toStories(component: string): Promise<string> {
 																												kind={'init' as const}
 																											/> as estree.Property,
 																											<property
-																												key={<identifier name='computed' /> as estree.Identifier}
-																												value={
-																													<object-expression
-																														properties={[
-																															<property
-																																key={<identifier name='props' /> as estree.Identifier}
-																																value={
-																																	<function-expression
-																																		params={[]}
-																																		body={
-																																			<block-statement
-																																				body={[
-																																					<return-statement
-																																						argument={
-																																							<object-expression
-																																								properties={[
-																																									<spread-element
-																																										argument={
-																																											<member-expression
-																																												object={<this-expression /> as estree.ThisExpression}
-																																												property={<identifier name='args' /> as estree.Identifier}
-																																											/> as estree.MemberExpression
-																																										}
-																																									/> as estree.SpreadElement,
-																																								]}
-																																							/> as estree.ObjectExpression
-																																						}
-																																					/> as estree.ReturnStatement,
-																																				]}
-																																			/> as estree.BlockStatement
-																																		}
-																																	/> as estree.FunctionExpression
-																																}
-																																method
-																																kind={'init' as const}
-																															/> as estree.Property,
-																														]}
-																													/> as estree.ObjectExpression
-																												}
-																												kind={'init' as const}
-																											/> as estree.Property,
-																											<property
 																												key={<identifier name='template' /> as estree.Identifier}
-																												value={<literal value={`<${identifier.name} v-bind="props" />`} /> as estree.Literal}
+																												value={<literal value={`<${identifier.name} v-bind="args" />`} /> as estree.Literal}
 																												kind={'init' as const}
 																											/> as estree.Property,
 																										]}
@@ -453,6 +411,9 @@ function toStories(component: string): Promise<string> {
 		globSync('src/components/MkAutocomplete.vue'),
 		globSync('src/components/MkAvatars.vue'),
 		globSync('src/components/Mk[B-E]*.vue'),
+		globSync('src/components/MkNestedWidgetEditor.vue'),
+		globSync('src/components/MkNoteFooter.vue'),
+		globSync('src/components/MkWidgetSettingsDialog.vue'),
 		globSync('src/components/MkFlashPreview.vue'),
 		globSync('src/components/MkGalleryPostPreview.vue'),
 		globSync('src/components/MkSignupServerRules.vue'),
@@ -467,6 +428,7 @@ function toStories(component: string): Promise<string> {
 		globSync('src/pages/admin/overview.ap-requests.vue'),
 		globSync('src/pages/user/home.vue'),
 		globSync('src/pages/search.vue'),
+		globSync('src/widgets/WidgetTlDigest.vue'),
 	].flat();
 	await Promise.all(components.map(async (component) => {
 		const stories = component.replace(/\.vue$/, '.stories.ts');

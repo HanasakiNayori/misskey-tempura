@@ -12,6 +12,7 @@
 import * as nestedProperty from 'nested-property';
 import { EntitySchema, LessThan, Between } from 'typeorm';
 import { dateUTC, isTimeSame, isTimeBefore, subtractTime, addTime } from '@/misc/prelude/time.js';
+import { sqlStringEscape } from '@/misc/sql-string-escape.js';
 import type Logger from '@/logger.js';
 import { bindThis } from '@/decorators.js';
 import { MiRepository, miRepository } from '@/models/_.js';
@@ -21,12 +22,14 @@ const COLUMN_PREFIX = '___' as const;
 const UNIQUE_TEMP_COLUMN_PREFIX = 'unique_temp___' as const;
 const COLUMN_DELIMITER = '_' as const;
 
+type ValueRange = 'big' | 'medium' | 'small';
+
 type Schema = Record<string, {
 	uniqueIncrement?: boolean;
 
 	intersection?: string[] | ReadonlyArray<string>;
 
-	range?: 'big' | 'small' | 'medium';
+	range?: ValueRange;
 
 	// previousな値を引き継ぐかどうか
 	accumulate?: boolean;
@@ -60,11 +63,58 @@ const camelToSnake = (str: string): string => {
 	return str.replace(/([A-Z])/g, s => '_' + s.charAt(0).toLowerCase());
 };
 
-const removeDuplicates = (array: any[]) => Array.from(new Set(array));
+const COLUMN_RANGE_LIMITS = {
+	small: { min: -32768, max: 32767 }, // smallint
+	medium: { min: -2147483648, max: 2147483647 }, // integer
+} as const satisfies Partial<Record<ValueRange, { min: number; max: number; }>>;
+
+const getColumnRangeLimit = (range?: ValueRange): { min: number; max: number; } | null => {
+	return range === 'big' ? null : COLUMN_RANGE_LIMITS[range ?? 'medium'];
+};
+
+/**
+ * カラムの型が表現できる範囲に値を丸める。
+ * 範囲を超えた値を書き込もうとするとDBがエラーを返し、
+ * そのチャートの更新が以降ずっと失敗し続ける(=バッファが解放されない)ため、
+ * 精度を犠牲にしてでも更新自体は成功させる。
+ */
+const clampToColumnRange = (value: number, range?: ValueRange): number => {
+	const limit = getColumnRangeLimit(range);
+	if (limit == null) return value;
+	return Math.min(Math.max(value, limit.min), limit.max);
+};
+
+/**
+ * カラムを加減算するSQL式を作る。
+ * 結果がカラムの型の範囲を超える場合は上限/下限で頭打ちにする。
+ */
+const buildIncrementExpression = (columnName: string, value: number, range?: ValueRange): string => {
+	const limit = getColumnRangeLimit(range);
+	if (limit == null) {
+		return value > 0 ? `"${columnName}" + ${value}` : `"${columnName}" - ${Math.abs(value)}`;
+	}
+	// 加減算の途中でオーバーフローしないよう、bigintに広げてから丸める
+	return value > 0
+		? `LEAST("${columnName}"::bigint + ${value}, ${limit.max})`
+		: `GREATEST("${columnName}"::bigint - ${Math.abs(value)}, ${limit.min})`;
+};
 
 type Commit<S extends Schema> = {
 	[K in keyof S]?: S[K]['uniqueIncrement'] extends true ? string[] : number;
 };
+
+type ChartDiff = Record<string, number | Set<string>>;
+
+function mergeDiff(target: ChartDiff, key: string, value: number | Iterable<string>): void {
+	const previous = target[key];
+	if (typeof value === 'number') {
+		target[key] = (typeof previous === 'number' ? previous : 0) + value;
+	} else {
+		const items = previous instanceof Set ? previous : new Set<string>();
+		for (const item of value) items.add(item);
+		target[key] = items;
+	}
+}
 
 export type KVs<S extends Schema> = {
 	[K in keyof S]: number;
@@ -141,10 +191,7 @@ export default abstract class Chart<T extends Schema> {
 	public schema: T;
 
 	private name: string;
-	private buffer: {
-		diff: Commit<T>;
-		group: string | null;
-	}[] = [];
+	private buffer = new Map<string | null, ChartDiff>();
 	// ↓にしたいけどfindOneとかで型エラーになる
 	//private repositoryForHour: Repository<RawRecord<T>> & MiRepository<RawRecord<T>>;
 	//private repositoryForDay: Repository<RawRecord<T>> & MiRepository<RawRecord<T>>;
@@ -407,20 +454,28 @@ export default abstract class Chart<T extends Schema> {
 	}
 
 	protected commit(diff: Commit<T>, group: string | null = null): void {
+		let pending = this.buffer.get(group);
+		if (pending == null) this.buffer.set(group, pending = {});
+
 		for (const [k, v] of Object.entries(diff)) {
-			if (v == null || v === 0 || (Array.isArray(v) && v.length === 0)) delete diff[k];
+			if (v == null || v === 0 || (Array.isArray(v) && v.length === 0)) continue;
+			mergeDiff(pending, k, v);
 		}
-		this.buffer.push({
-			diff, group,
-		});
 	}
 
 	@bindThis
 	public async save(): Promise<void> {
-		if (this.buffer.length === 0) {
+		if (this.buffer.size === 0) {
 			this.logger.info(`${this.name}: Write skipped`);
 			return;
 		}
+
+		// バッファは書き込みを試みる前に切り離す。
+		// DBへの書き込みが失敗した場合、その分の集計は失われるが、
+		// バッファに残し続けると失敗し続けた場合に際限なく積み上がり、メモリリークになるため。
+		// (この処理が始まった後に追加された分は次回の書き込み対象になる)
+		const buffer = this.buffer;
+		this.buffer = new Map();
 
 		// TODO: 前の時間のログがbufferにあった場合のハンドリング
 		// 例えば、save が20分ごとに行われるとして、前回行われたのは 01:50 だったとする。
@@ -429,19 +484,14 @@ export default abstract class Chart<T extends Schema> {
 		// これを回避するための実装は複雑になりそうなため、一旦保留。
 
 		const update = async (logHour: RawRecord<T>, logDay: RawRecord<T>): Promise<void> => {
-			const finalDiffs = {} as Record<string, number | string[]>;
-
-			for (const diff of this.buffer.filter(q => q.group == null || (q.group === logHour.group)).map(q => q.diff)) {
-				for (const [k, v] of Object.entries(diff)) {
-					if (finalDiffs[k] == null) {
-						finalDiffs[k] = v;
-					} else {
-						if (typeof finalDiffs[k] === 'number') {
-							(finalDiffs[k] as number) += v as number;
-						} else {
-							(finalDiffs[k] as string[]) = (finalDiffs[k] as string[]).concat(v);
-						}
-					}
+			const sharedDiff = buffer.get(null);
+			const groupDiff = logHour.group != null ? buffer.get(logHour.group) : undefined;
+			let finalDiffs = groupDiff ?? sharedDiff ?? {};
+			if (sharedDiff != null && groupDiff != null) {
+				// Ungrouped updates also apply to the groups saved in this batch.
+				finalDiffs = {};
+				for (const diff of [sharedDiff, groupDiff]) {
+					for (const [k, v] of Object.entries(diff)) mergeDiff(finalDiffs, k, v);
 				}
 			}
 
@@ -450,29 +500,26 @@ export default abstract class Chart<T extends Schema> {
 			for (const [k, v] of Object.entries(finalDiffs)) {
 				if (typeof v === 'number') {
 					const name = COLUMN_PREFIX + k.replaceAll('.', COLUMN_DELIMITER) as string & keyof Columns<T>;
-					if (v > 0) queryForHour[name] = () => `"${name}" + ${v}`;
-					if (v < 0) queryForHour[name] = () => `"${name}" - ${Math.abs(v)}`;
-					if (v > 0) queryForDay[name] = () => `"${name}" + ${v}`;
-					if (v < 0) queryForDay[name] = () => `"${name}" - ${Math.abs(v)}`;
-				} else if (Array.isArray(v) && v.length > 0) { // ユニークインクリメント
-					const tempColumnName = UNIQUE_TEMP_COLUMN_PREFIX + k.replaceAll('.', COLUMN_DELIMITER) as string & keyof TempColumnsForUnique<T>;
-					// TODO: item をSQLエスケープ
-					const itemsForHour = v.filter(item => !(logHour[tempColumnName] as unknown as string[]).includes(item)).map(item => `"${item}"`);
-					const itemsForDay = v.filter(item => !(logDay[tempColumnName] as unknown as string[]).includes(item)).map(item => `"${item}"`);
-					if (itemsForHour.length > 0) queryForHour[tempColumnName] = () => `array_cat("${tempColumnName}", '{${itemsForHour.join(',')}}'::varchar[])`;
-					if (itemsForDay.length > 0) queryForDay[tempColumnName] = () => `array_cat("${tempColumnName}", '{${itemsForDay.join(',')}}'::varchar[])`;
-				}
-			}
-
-			// bake cardinality
-			for (const [k, v] of Object.entries(finalDiffs)) {
-				if (this.schema[k].uniqueIncrement) {
+					if (v !== 0) {
+						const exp = buildIncrementExpression(name, v, this.schema[k].range);
+						queryForHour[name] = () => exp;
+						queryForDay[name] = () => exp;
+					}
+				} else { // ユニークインクリメント
 					const name = COLUMN_PREFIX + k.replaceAll('.', COLUMN_DELIMITER) as keyof Columns<T>;
-					const tempColumnName = UNIQUE_TEMP_COLUMN_PREFIX + k.replaceAll('.', COLUMN_DELIMITER) as keyof TempColumnsForUnique<T>;
-					const cardinalityOfHour = new Set([...(v as string[]), ...(logHour[tempColumnName] as unknown as string[])]).size;
-					const cardinalityOfDay = new Set([...(v as string[]), ...(logDay[tempColumnName] as unknown as string[])]).size;
-					queryForHour[name] = cardinalityOfHour;
-					queryForDay[name] = cardinalityOfDay;
+					const tempColumnName = UNIQUE_TEMP_COLUMN_PREFIX + k.replaceAll('.', COLUMN_DELIMITER) as string & keyof TempColumnsForUnique<T>;
+					const existingHour = new Set(logHour[tempColumnName] as unknown as string[]);
+					const existingDay = new Set(logDay[tempColumnName] as unknown as string[]);
+					const itemsForHour: string[] = [];
+					const itemsForDay: string[] = [];
+					for (const item of v) {
+						if (!existingHour.has(item)) itemsForHour.push(sqlStringEscape(item));
+						if (!existingDay.has(item)) itemsForDay.push(sqlStringEscape(item));
+					}
+					if (itemsForHour.length > 0) queryForHour[tempColumnName] = () => `array_cat("${tempColumnName}", ARRAY[${itemsForHour.join(',')}]::varchar[])`;
+					if (itemsForDay.length > 0) queryForDay[tempColumnName] = () => `array_cat("${tempColumnName}", ARRAY[${itemsForDay.join(',')}]::varchar[])`;
+					queryForHour[name] = clampToColumnRange(existingHour.size + itemsForHour.length, this.schema[k].range);
+					queryForDay[name] = clampToColumnRange(existingDay.size + itemsForDay.length, this.schema[k].range);
 				}
 			}
 
@@ -484,13 +531,13 @@ export default abstract class Chart<T extends Schema> {
 					const name = COLUMN_PREFIX + k.replaceAll('.', COLUMN_DELIMITER) as keyof Columns<T>;
 					const firstKey = intersection[0];
 					const firstTempColumnName = UNIQUE_TEMP_COLUMN_PREFIX + firstKey.replaceAll('.', COLUMN_DELIMITER) as keyof TempColumnsForUnique<T>;
-					const firstValues = finalDiffs[firstKey] as string[] | undefined;
+					const firstValues = finalDiffs[firstKey] as Set<string> | undefined;
 					const currentValuesForHour = new Set([...(firstValues ?? []), ...(logHour[firstTempColumnName] as unknown as string[])]);
 					const currentValuesForDay = new Set([...(firstValues ?? []), ...(logDay[firstTempColumnName] as unknown as string[])]);
 					for (let i = 1; i < intersection.length; i++) {
 						const targetKey = intersection[i];
 						const targetTempColumnName = UNIQUE_TEMP_COLUMN_PREFIX + targetKey.replaceAll('.', COLUMN_DELIMITER) as keyof TempColumnsForUnique<T>;
-						const targetValues = finalDiffs[targetKey] as string[] | undefined;
+						const targetValues = finalDiffs[targetKey] as Set<string> | undefined;
 						const targetValuesForHour = new Set([...(targetValues ?? []), ...(logHour[targetTempColumnName] as unknown as string[])]);
 						const targetValuesForDay = new Set([...(targetValues ?? []), ...(logDay[targetTempColumnName] as unknown as string[])]);
 						currentValuesForHour.forEach(v => {
@@ -500,8 +547,8 @@ export default abstract class Chart<T extends Schema> {
 							if (!targetValuesForDay.has(v)) currentValuesForDay.delete(v);
 						});
 					}
-					queryForHour[name] = currentValuesForHour.size;
-					queryForDay[name] = currentValuesForDay.size;
+					queryForHour[name] = clampToColumnRange(currentValuesForHour.size, v.range);
+					queryForDay[name] = clampToColumnRange(currentValuesForDay.size, v.range);
 				}
 			}
 
@@ -520,15 +567,10 @@ export default abstract class Chart<T extends Schema> {
 			]);
 
 			this.logger.info(`${this.name + (logHour.group ? `:${logHour.group}` : '')}: Updated`);
-
-			// TODO: この一連の処理が始まった後に新たにbufferに入ったものは消さないようにする
-			this.buffer = this.buffer.filter(q => q.group != null && (q.group !== logHour.group));
 		};
 
-		const groups = removeDuplicates(this.buffer.map(log => log.group));
-
 		await Promise.all(
-			groups.map(group =>
+			Array.from(buffer.keys(), group =>
 				Promise.all([
 					this.claimCurrentLog(group, 'hour'),
 					this.claimCurrentLog(group, 'day'),
@@ -543,7 +585,7 @@ export default abstract class Chart<T extends Schema> {
 		const columns = {} as Record<keyof Columns<T>, number>;
 		for (const [k, v] of Object.entries(data) as ([keyof typeof data, number])[]) {
 			const name = COLUMN_PREFIX + (k as string).replaceAll('.', COLUMN_DELIMITER) as keyof Columns<T>;
-			columns[name] = v;
+			columns[name] = clampToColumnRange(v, this.schema[k as string].range);
 		}
 
 		if (Object.keys(columns).length === 0) {

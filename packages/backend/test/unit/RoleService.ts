@@ -451,8 +451,8 @@ describe('RoleService', () => {
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
-			const role1 = await createRole({ name: 'admin', isAdministrator: true });
-			const role2 = await createRole({ name: 'moderator', isModerator: true });
+			const role1 = await createRole({ name: 'admin', isAdministrator: true, permissionGroup: 'Admin' as const });
+			const role2 = await createRole({ name: 'moderator', isModerator: true, permissionGroup: 'MainModerator' as const });
 			const role3 = await createRole({ name: 'normal' });
 
 			await Promise.all([
@@ -477,8 +477,8 @@ describe('RoleService', () => {
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
-			const role1 = await createRole({ name: 'admin', isAdministrator: true });
-			const role2 = await createRole({ name: 'moderator', isModerator: true });
+			const role1 = await createRole({ name: 'admin', isAdministrator: true, permissionGroup: 'Admin' as const });
+			const role2 = await createRole({ name: 'moderator', isModerator: true, permissionGroup: 'MainModerator' as const });
 			const role3 = await createRole({ name: 'normal' });
 
 			await Promise.all([
@@ -503,8 +503,8 @@ describe('RoleService', () => {
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
-			const role1 = await createRole({ name: 'admin', isAdministrator: true });
-			const role2 = await createRole({ name: 'moderator', isModerator: true });
+			const role1 = await createRole({ name: 'admin', isAdministrator: true, permissionGroup: 'Admin' as const });
+			const role2 = await createRole({ name: 'moderator', isModerator: true, permissionGroup: 'MainModerator' as const });
 			const role3 = await createRole({ name: 'normal' });
 
 			await Promise.all([
@@ -529,8 +529,8 @@ describe('RoleService', () => {
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
-			const role1 = await createRole({ name: 'admin', isAdministrator: true });
-			const role2 = await createRole({ name: 'moderator', isModerator: true });
+			const role1 = await createRole({ name: 'admin', isAdministrator: true, permissionGroup: 'Admin' as const });
+			const role2 = await createRole({ name: 'moderator', isModerator: true, permissionGroup: 'MainModerator' as const });
 			const role3 = await createRole({ name: 'normal' });
 
 			await Promise.all([
@@ -555,8 +555,8 @@ describe('RoleService', () => {
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
-			const role1 = await createRole({ name: 'admin', isAdministrator: true });
-			const role2 = await createRole({ name: 'moderator', isModerator: true });
+			const role1 = await createRole({ name: 'admin', isAdministrator: true, permissionGroup: 'Admin' as const });
+			const role2 = await createRole({ name: 'moderator', isModerator: true, permissionGroup: 'MainModerator' as const });
 			const role3 = await createRole({ name: 'normal' });
 
 			await Promise.all([
@@ -581,8 +581,8 @@ describe('RoleService', () => {
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
-			const role1 = await createRole({ name: 'admin', isAdministrator: true });
-			const role2 = await createRole({ name: 'moderator', isModerator: true });
+			const role1 = await createRole({ name: 'admin', isAdministrator: true, permissionGroup: 'Admin' as const });
+			const role2 = await createRole({ name: 'moderator', isModerator: true, permissionGroup: 'MainModerator' as const });
 			const role3 = await createRole({ name: 'normal' });
 
 			await Promise.all([
@@ -607,8 +607,8 @@ describe('RoleService', () => {
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
-			const role1 = await createRole({ name: 'admin', isAdministrator: true });
-			const role2 = await createRole({ name: 'moderator', isModerator: true });
+			const role1 = await createRole({ name: 'admin', isAdministrator: true, permissionGroup: 'Admin' as const });
+			const role2 = await createRole({ name: 'moderator', isModerator: true, permissionGroup: 'MainModerator' as const });
 			const role3 = await createRole({ name: 'normal' });
 
 			await Promise.all([
@@ -633,8 +633,8 @@ describe('RoleService', () => {
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
-			const role1 = await createRole({ name: 'admin', isAdministrator: true });
-			const role2 = await createRole({ name: 'moderator', isModerator: true });
+			const role1 = await createRole({ name: 'admin', isAdministrator: true, permissionGroup: 'Admin' as const });
+			const role2 = await createRole({ name: 'moderator', isModerator: true, permissionGroup: 'MainModerator' as const });
 			const role3 = await createRole({ name: 'normal' });
 
 			await Promise.all([
@@ -653,6 +653,55 @@ describe('RoleService', () => {
 			});
 			expect(result).toEqual([adminUser1.id, modeUser1.id, rootUser.id]);
 		});
+
+		test('Moderator (サブモデレーター) 階級のロールもモデレーターとして扱われる', async () => {
+			const [subModUser1, normalUser1] = await Promise.all([
+				createUser(), createUser(),
+			]);
+
+			const roleSubMod = await createRole({ name: 'subModerator', isModerator: true, permissionGroup: 'Moderator' as const });
+			const roleNormal = await createRole({ name: 'normal' });
+
+			await Promise.all([
+				assignRole({ userId: subModUser1.id, roleId: roleSubMod.id }),
+				assignRole({ userId: normalUser1.id, roleId: roleNormal.id }),
+			]);
+
+			const result = await roleService.getModeratorIds({
+				includeAdmins: false,
+				includeRoot: false,
+				excludeExpire: false,
+			});
+			expect(result).toEqual([subModUser1.id]);
+
+			// UI 向けの判定ではサブモデレーター以上として扱われる
+			expect(await roleService.isSubModeratorOrAbove(subModUser1)).toBe(true);
+			expect(await roleService.isSubModeratorOrAbove(normalUser1)).toBe(false);
+
+			// 私信閲覧や他人のデータ削除に使う isModerator は付与しない
+			expect(await roleService.isModerator(subModUser1)).toBe(false);
+
+			// Moderator 階級は管理者権限を持たない
+			expect(await roleService.isAdministrator(subModUser1)).toBe(false);
+		});
+
+		test('permissionGroup 変更時に後方互換フラグが再導出される', async () => {
+			const user = await createUser();
+			// Normal ロールを作成して Moderator へ更新
+			const roleNormal = await createRole({ name: 'toModerator', permissionGroup: 'Normal' as const });
+			expect(roleNormal.isModerator).toBe(false);
+
+			await roleService.update(roleNormal, { permissionGroup: 'Moderator' } as Partial<MiRole>);
+
+			const updated = await rolesRepository.findOneByOrFail({ id: roleNormal.id });
+			expect(updated.permissionGroup).toBe('Moderator');
+			expect(updated.isModerator).toBe(true);
+			expect(updated.isAdministrator).toBe(false);
+
+			await assignRole({ userId: user.id, roleId: roleNormal.id });
+			expect(await roleService.isSubModeratorOrAbove(user)).toBe(true);
+			expect(await roleService.isModerator(user)).toBe(false);
+		});
 	});
 
 	describe('getAdministratorIds', () => {
@@ -662,8 +711,8 @@ describe('RoleService', () => {
 			const normalUser = await createUser();
 			const moderatorUser = await createUser();
 
-			const adminRole = await createRole({ name: 'admin', isAdministrator: true, isModerator: false });
-			const moderatorRole = await createRole({ name: 'moderator', isModerator: true, isAdministrator: false });
+			const adminRole = await createRole({ name: 'admin', isAdministrator: true, isModerator: false, permissionGroup: 'Admin' as const });
+			const moderatorRole = await createRole({ name: 'moderator', isModerator: true, isAdministrator: false, permissionGroup: 'MainModerator' as const });
 			const normalRole = await createRole({ name: 'normal', isAdministrator: false, isModerator: false });
 
 			await roleService.assign(adminUser1.id, adminRole.id);
@@ -698,8 +747,8 @@ describe('RoleService', () => {
 
 		test('should not include duplicate user IDs if a user has multiple administrator roles', async () => {
 			const adminUser = await createUser();
-			const adminRole1 = await createRole({ name: 'admin1', isAdministrator: true });
-			const adminRole2 = await createRole({ name: 'admin2', isAdministrator: true });
+			const adminRole1 = await createRole({ name: 'admin1', isAdministrator: true, permissionGroup: 'Admin' as const });
+			const adminRole2 = await createRole({ name: 'admin2', isAdministrator: true, permissionGroup: 'Admin' as const });
 
 			await roleService.assign(adminUser.id, adminRole1.id);
 			await roleService.assign(adminUser.id, adminRole2.id);
@@ -882,6 +931,22 @@ describe('RoleService', () => {
 			const role = await createConditionalRole({
 				id: aidx(),
 				type: 'isSuspended',
+			});
+
+			const actual1 = await roleService.getUserRoles(user1.id);
+			const actual2 = await roleService.getUserRoles(user2.id);
+			expect(actual1.some(r => r.id === role.id)).toBe(false);
+			expect(actual2.some(r => r.id === role.id)).toBe(true);
+		});
+
+		test('不審なログインが検知されている', async () => {
+			const [user1, user2] = await Promise.all([
+				createUser({ suspiciousLoginDetectedAt: null }),
+				createUser({ suspiciousLoginDetectedAt: new Date() }),
+			]);
+			const role = await createConditionalRole({
+				id: aidx(),
+				type: 'isSuspiciousLoginDetected',
 			});
 
 			const actual1 = await roleService.getUserRoles(user1.id);

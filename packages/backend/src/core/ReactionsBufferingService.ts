@@ -171,10 +171,19 @@ export class ReactionsBufferingService implements OnApplicationShutdown {
 
 		// TODO: SQL一個にまとめたい
 		for (const [noteId, buffered] of bufferedMap) {
-			const sql = Object.entries(buffered.deltas)
-				.map(([reaction, count]) =>
-					`jsonb_set("reactions", '{${reaction}}', (COALESCE("reactions"->>'${reaction}', '0')::int + ${count})::text::jsonb)`)
-				.join(' || ');
+			const deltas = Object.entries(buffered.deltas);
+			if (deltas.length === 0) continue;
+
+			// 種類ごとの jsonb_set を || で結合すると、右側の JSON が左側の全キーを上書きして
+			// 片方の種類の差分が失われる。ネストして累積させる (キーは重複しないので、
+			// 増減の基準値は元の "reactions" から読んでよい)。
+			const parameters: Record<string, string | number> = {};
+			let sql = '"reactions"';
+			for (const [i, [reaction, count]] of deltas.entries()) {
+				sql = `jsonb_set(${sql}, ARRAY[:reaction${i}], (COALESCE("reactions"->>:reaction${i}, '0')::int + :count${i})::text::jsonb)`;
+				parameters[`reaction${i}`] = reaction;
+				parameters[`count${i}`] = count;
+			}
 
 			this.notesRepository.createQueryBuilder().update()
 				.set({
@@ -182,6 +191,7 @@ export class ReactionsBufferingService implements OnApplicationShutdown {
 					reactionAndUserPairCache: buffered.pairs.map(x => x.join('/')),
 				})
 				.where('id = :id', { id: noteId })
+				.setParameters(parameters)
 				.execute();
 		}
 	}

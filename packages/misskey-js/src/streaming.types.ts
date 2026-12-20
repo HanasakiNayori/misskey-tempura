@@ -64,6 +64,7 @@ export type Channels = {
 			readAntenna: (payload: Antenna) => void;
 			receiveFollowRequest: (payload: User) => void;
 			announcementCreated: (payload: AnnouncementCreated) => void;
+			llmJobUpdated: (payload: { jobId: string; purpose: string; status: string; cancelRequested: boolean }) => void;
 		};
 		receives: null;
 	};
@@ -71,6 +72,8 @@ export type Channels = {
 		params: {
 			withRenotes?: boolean;
 			withFiles?: boolean;
+			/** true のとき返信を常に配信する。false や省略時も、フォローごとの返信設定では配信される場合がある。 */
+			withReplies?: boolean;
 		};
 		events: {
 			note: (payload: Note) => void;
@@ -114,6 +117,8 @@ export type Channels = {
 			listId: string;
 			withFiles?: boolean;
 			withRenotes?: boolean;
+			/** true のとき返信を常に配信する。false や省略時も、リストメンバーごとの返信設定では配信される場合がある。 */
+			withReplies?: boolean;
 		};
 		events: {
 			note: (payload: Note) => void;
@@ -138,12 +143,22 @@ export type Channels = {
 		};
 		receives: null;
 	};
+	relayTimeline: {
+		params: {
+			relayId: string;
+		};
+		events: {
+			note: (payload: Note) => void;
+		};
+		receives: null;
+	};
 	antenna: {
 		params: {
 			antennaId: string;
 		};
 		events: {
 			note: (payload: Note) => void;
+			noteMatched: (payload: { noteId: Note['id']; matchedKeywords: string[][]; matchedExcludeKeywords: string[][] }) => void;
 		};
 		receives: null;
 	};
@@ -153,6 +168,16 @@ export type Channels = {
 		};
 		events: {
 			note: (payload: Note) => void;
+		};
+		receives: null;
+	};
+	clip: {
+		params: {
+			clipId: string;
+		};
+		events: {
+			updated: () => void;
+			deleted: () => void;
 		};
 		receives: null;
 	};
@@ -254,6 +279,7 @@ export type Channels = {
 		};
 		events: {
 			message: (payload: ChatMessageLite) => void;
+			updated: (payload: ChatMessageLite) => void;
 			deleted: (payload: ChatMessageLite['id']) => void;
 			react: (payload: {
 				reaction: string;
@@ -278,6 +304,7 @@ export type Channels = {
 		};
 		events: {
 			message: (payload: ChatMessageLite) => void;
+			updated: (payload: ChatMessageLite) => void;
 			deleted: (payload: ChatMessageLite['id']) => void;
 			react: (payload: {
 				reaction: string;

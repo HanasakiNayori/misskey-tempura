@@ -6,6 +6,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { Endpoint } from '@/server/api/endpoint-base.js';
 import type { InstancesRepository } from '@/models/_.js';
+import { UtilityService } from '@/core/UtilityService.js';
 import { InstanceEntityService } from '@/core/entities/InstanceEntityService.js';
 import { MetaService } from '@/core/MetaService.js';
 import { RoleService } from '@/core/RoleService.js';
@@ -18,7 +19,8 @@ export const meta = {
 	requireCredential: false,
 	kind: 'read:federation',
 	allowGet: true,
-	cacheSec: 3600,
+	// 匿名公開の設定変更が即時に反映されるよう、匿名応答はキャッシュさせない
+	noStoreWhenAnonymous: true,
 
 	res: {
 		type: 'array',
@@ -80,6 +82,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 		private instanceEntityService: InstanceEntityService,
 		private metaService: MetaService,
 		private roleService: RoleService,
+		private utilityService: UtilityService,
 	) {
 		super(meta, paramDef, async (ps, me) => {
 			const query = this.instancesRepository.createQueryBuilder('instance');
@@ -88,7 +91,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 
 			if (!me) {
 				// 未認証ユーザーの場合、metaの設定に応じて空配列にする
-				if (!metaData.entranceShowFederation) {
+				if (!metaData.allowAnonymousFederationInstances) {
 					return [];
 				}
 				// デフォルトのフィルタ条件を強制する
@@ -245,8 +248,34 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				});
 			}
 
-			const instances = await query.limit(ps.limit).offset(ps.offset).getMany();
-			return await this.instanceEntityService.packMany(instances, me);
+			const rows = await query.limit(ps.limit).offset(ps.offset).getMany();
+
+			// show-instance と同じく、管理者以外にはモデレーション状態を返さない。
+			// 完全一致の SQL ではサブドメイン単位のブロック・サイレンス・メディアサイレンスが
+			// すり抜けるため、取得後にサブドメイン対応の判定で除外する
+			let instances = rows;
+			const maskModeration = !isRoot;
+			if (maskModeration) {
+				instances = rows.filter(instance =>
+					instance.suspensionState === 'none' &&
+					!instance.quarantineLimited &&
+					!this.utilityService.isMediaSilencedHost(metaData.mediaSilencedHosts, instance.host) &&
+					!this.utilityService.isSilencedHost(metaData.silencedHosts, instance.host) &&
+					!this.utilityService.isBlockedHost(metaData.blockedHosts, instance.host));
+			}
+
+			const packed = await this.instanceEntityService.packMany(instances, me);
+			if (maskModeration) {
+				return packed.map(data => ({
+					...data,
+					isBlocked: false,
+					isMediaSilenced: false,
+					isQuarantineLimited: false,
+					isSilenced: false,
+					isSuspended: false,
+				}));
+			}
+			return packed;
 		});
 	}
 }

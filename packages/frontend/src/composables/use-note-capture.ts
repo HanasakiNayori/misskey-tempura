@@ -15,20 +15,26 @@ import { store } from '@/store.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { prefer } from '@/preferences.js';
 import { globalEvents } from '@/events.js';
+import { noteEvents } from '@/utility/note-events.js';
 
-export const noteEvents = new EventEmitter<{
-	[ev: `reacted:${string}`]: (ctx: { userId: Misskey.entities.User['id']; reaction: string; emoji?: { name: string; url: string; } | null; }) => void;
-	[ev: `unreacted:${string}`]: (ctx: { userId: Misskey.entities.User['id']; reaction: string; emoji?: { name: string; url: string; } | null; }) => void;
-	[ev: `pollVoted:${string}`]: (ctx: { userId: Misskey.entities.User['id']; choice: number; }) => void;
-}>();
+export { noteEvents };
+
+type NoteDiff = Pick<Misskey.entities.Note, 'reactions' | 'reactionEmojis'> & {
+	pollChoices?: NonNullable<Misskey.entities.Note['poll']>['choices'];
+};
 
 const fetchEvent = new EventEmitter<{
-	[id: string]: Pick<Misskey.entities.Note, 'reactions' | 'reactionEmojis'>;
+	[id: string]: NoteDiff;
 }>();
 
 const pollingQueue = new Map<string, {
 	referenceCount: number;
 	lastAddedAt: number;
+}>();
+
+const realtimeCaptureQueue = new Map<string, {
+	referenceCount: number;
+	hasPoll: boolean;
 }>();
 
 function pollingEnqueue(note: Pick<Misskey.entities.Note, 'id' | 'createdAt'>) {
@@ -61,6 +67,168 @@ function pollingDequeue(note: Pick<Misskey.entities.Note, 'id' | 'createdAt'>) {
 	}
 }
 
+function realtimeCaptureEnqueue(note: Pick<Misskey.entities.Note, 'id' | 'poll'>) {
+	const data = realtimeCaptureQueue.get(note.id);
+	realtimeCaptureQueue.set(note.id, {
+		referenceCount: (data?.referenceCount ?? 0) + 1,
+		hasPoll: note.poll != null,
+	});
+}
+
+function realtimeCaptureDequeue(note: Pick<Misskey.entities.Note, 'id'>) {
+	const data = realtimeCaptureQueue.get(note.id);
+	if (data == null) return;
+
+	if (data.referenceCount === 1) {
+		realtimeCaptureQueue.delete(note.id);
+	} else {
+		realtimeCaptureQueue.set(note.id, {
+			...data,
+			referenceCount: data.referenceCount - 1,
+		});
+	}
+}
+
+function isNoSuchNoteError(error: unknown): boolean {
+	return error != null && typeof error === 'object' && (error as { code?: unknown }).code === 'NO_SUCH_NOTE';
+}
+
+function markNoteUnavailable(noteId: string): void {
+	globalEvents.emit('noteDeleted', noteId);
+	realtimeCaptureQueue.delete(noteId);
+}
+
+const realtimeNoteUpdateRevisions = new Map<string, number>();
+
+function getRealtimeNoteUpdateRevision(noteId: string): number {
+	return realtimeNoteUpdateRevisions.get(noteId) ?? 0;
+}
+
+function bumpRealtimeNoteUpdateRevision(noteId: string): void {
+	realtimeNoteUpdateRevisions.set(noteId, getRealtimeNoteUpdateRevision(noteId) + 1);
+}
+
+function emitNoteDiffs(items: { id: string; reactions: Misskey.entities.Note['reactions']; reactionEmojis: Misskey.entities.Note['reactionEmojis']; pollChoices?: NoteDiff['pollChoices'] }[], generation?: number): void {
+	if (generation != null && generation !== realtimeCaptureDirtyGeneration) return;
+	for (const item of items) {
+		fetchEvent.emit(item.id, {
+			reactions: item.reactions,
+			reactionEmojis: item.reactionEmojis,
+			...(item.pollChoices ? { pollChoices: item.pollChoices } : {}),
+		});
+		noteEvents.emit(`diffFetched:${item.id}`);
+	}
+}
+
+function fetchNoteDiffs(ids: string[], generation?: number): Promise<boolean> {
+	if (ids.length === 0) return Promise.resolve(true);
+	const startRevisions = generation == null ? null : new Map(ids.map(id => [id, getRealtimeNoteUpdateRevision(id)]));
+	return misskeyApi('notes/show-partial-bulk', {
+		noteIds: ids,
+	}).then(items => {
+		const freshItems = startRevisions == null ? items : items.filter(item => getRealtimeNoteUpdateRevision(item.id) === startRevisions.get(item.id));
+		emitNoteDiffs(freshItems, generation);
+		return freshItems.length === items.length;
+	}).catch(() => {
+		// 次回のポーリングまたは再接続で再同期する
+		return false;
+	});
+}
+
+function fetchPollNoteDiff(id: string, generation?: number): Promise<boolean> {
+	const startRevision = generation == null ? null : getRealtimeNoteUpdateRevision(id);
+	return misskeyApi('notes/show', { noteId: id }).then(item => {
+		if (startRevision != null && getRealtimeNoteUpdateRevision(id) !== startRevision) return false;
+		emitNoteDiffs([{
+			id: item.id,
+			reactions: item.reactions,
+			reactionEmojis: item.reactionEmojis,
+			pollChoices: item.poll?.choices,
+		}], generation);
+		return true;
+	}).catch(error => {
+		if (isNoSuchNoteError(error)) {
+			markNoteUnavailable(id);
+			return true;
+		}
+		// 次回の再接続で再同期する
+		return false;
+	});
+}
+
+async function resyncRealtimeCaptures(generation?: number): Promise<boolean> {
+	const entries = [...realtimeCaptureQueue.entries()]
+		.sort(([a], [b]) => (a > b ? -1 : 1));
+	let succeeded = true;
+
+	for (let i = 0; i < entries.length; i += 100) {
+		const chunk = entries.slice(i, i + 100);
+		succeeded = await fetchNoteDiffs(chunk.map(([id]) => id), generation) && succeeded;
+
+		const pollIds = chunk.filter(([, data]) => data.hasPoll).map(([id]) => id);
+		for (let j = 0; j < pollIds.length; j += 5) {
+			const results = await Promise.all(pollIds.slice(j, j + 5).map(id => fetchPollNoteDiff(id, generation)));
+			succeeded = results.every(Boolean) && succeeded;
+		}
+	}
+
+	return succeeded;
+}
+
+let realtimeResyncConnection: Misskey.IStream | null = null;
+let realtimeCaptureDirty = false;
+let realtimeCaptureDirtyGeneration = 0;
+let realtimeCaptureResyncInFlight = false;
+let realtimeCaptureResyncRetryTimer: number | null = null;
+let realtimeCaptureResyncFailureCount = 0;
+const REALTIME_RESYNC_RETRY_DELAYS = [1000, 3000, 10000];
+
+function scheduleRealtimeCaptureResyncRetry(connection: Misskey.IStream): void {
+	if (realtimeCaptureResyncRetryTimer != null) return;
+	const delay = REALTIME_RESYNC_RETRY_DELAYS[Math.min(realtimeCaptureResyncFailureCount - 1, REALTIME_RESYNC_RETRY_DELAYS.length - 1)];
+	realtimeCaptureResyncRetryTimer = window.setTimeout(() => {
+		realtimeCaptureResyncRetryTimer = null;
+		runRealtimeCaptureResync(connection);
+	}, delay);
+}
+
+function runRealtimeCaptureResync(connection: Misskey.IStream): void {
+	if (!realtimeCaptureDirty || realtimeCaptureResyncInFlight || connection.state !== 'connected') return;
+	realtimeCaptureResyncInFlight = true;
+	const generation = realtimeCaptureDirtyGeneration;
+	void resyncRealtimeCaptures(generation).then(succeeded => {
+		if (generation !== realtimeCaptureDirtyGeneration) return;
+		realtimeCaptureDirty = !succeeded;
+		if (succeeded) {
+			realtimeCaptureResyncFailureCount = 0;
+		} else {
+			realtimeCaptureResyncFailureCount++;
+			scheduleRealtimeCaptureResyncRetry(connection);
+		}
+	}).finally(() => {
+		realtimeCaptureResyncInFlight = false;
+		if (generation !== realtimeCaptureDirtyGeneration && realtimeCaptureDirty) {
+			runRealtimeCaptureResync(connection);
+		}
+	});
+}
+
+function ensureRealtimeResync(connection: Misskey.IStream): void {
+	if (realtimeResyncConnection === connection) return;
+	if (connection.state === 'reconnecting') {
+		realtimeCaptureDirty = true;
+		realtimeCaptureDirtyGeneration++;
+	}
+	realtimeResyncConnection = connection;
+	connection.on('_disconnected_', () => {
+		realtimeCaptureDirty = true;
+		realtimeCaptureDirtyGeneration++;
+	});
+	connection.on('_connected_', () => {
+		runRealtimeCaptureResync(connection);
+	});
+}
+
 const CAPTURE_MAX = 30;
 const MIN_POLLING_INTERVAL = 1000 * 10;
 const POLLING_INTERVAL =
@@ -79,51 +247,58 @@ createVisibilityAwareInterval(() => {
 
 	if (ids.length === 0) return;
 
-	// まとめてリクエストするのではなく、個別にHTTPリクエスト投げてCDNにキャッシュさせた方がサーバーの負荷低減には良いかもしれない？
-	misskeyApi('notes/show-partial-bulk', {
-		noteIds: ids,
-	}).then((items) => {
-		for (const item of items) {
-			fetchEvent.emit(item.id, {
-				reactions: item.reactions,
-				reactionEmojis: item.reactionEmojis,
-			});
-		}
-	});
+	fetchNoteDiffs(ids);
 }, POLLING_INTERVAL);
+
+function subscribeFetchedDiff(noteId: string, $note: ReactiveNoteData, afterApply?: () => void): void {
+	function onFetched(data: NoteDiff): void {
+		$note.reactions = { ...data.reactions };
+		$note.reactionCount = Object.values(data.reactions).reduce((a, b) => a + b, 0);
+		$note.reactionEmojis = { ...data.reactionEmojis };
+		if (data.pollChoices) $note.pollChoices = data.pollChoices.map(choice => ({ ...choice }));
+		afterApply?.();
+	}
+
+	fetchEvent.on(noteId, onFetched);
+	onUnmounted(() => {
+		fetchEvent.off(noteId, onFetched);
+	});
+}
 
 function pollingSubscribe(props: {
 	note: Pick<Misskey.entities.Note, 'id' | 'createdAt'>;
 	$note: ReactiveNoteData;
+	afterApplyFetchedDiff?: () => void;
 }) {
 	const { note, $note } = props;
 
-	function onFetched(data: Pick<Misskey.entities.Note, 'reactions' | 'reactionEmojis'>): void {
-		$note.reactions = data.reactions;
-		$note.reactionCount = Object.values(data.reactions).reduce((a, b) => a + b, 0);
-		$note.reactionEmojis = data.reactionEmojis;
-	}
-
 	pollingEnqueue(note);
-	fetchEvent.on(note.id, onFetched);
+	subscribeFetchedDiff(note.id, $note, props.afterApplyFetchedDiff);
 
 	onUnmounted(() => {
 		pollingDequeue(note);
-		fetchEvent.off(note.id, onFetched);
 	});
 }
 
 function realtimeSubscribe(props: {
-	note: Pick<Misskey.entities.Note, 'id' | 'createdAt' | 'userId' | 'visibility'>;
+	note: Pick<Misskey.entities.Note, 'id' | 'createdAt' | 'userId' | 'visibility' | 'poll'>;
+	$note: ReactiveNoteData;
 	isDeletedRef?: { value: boolean };
+	afterApplyFetchedDiff?: () => void;
 }): void {
 	const note = props.note;
 	const connection = useStream();
+	ensureRealtimeResync(connection);
+	realtimeCaptureEnqueue(note);
+	subscribeFetchedDiff(note.id, props.$note, props.afterApplyFetchedDiff);
 
 	function onStreamNoteUpdated(noteData: NoteUpdatedEvent): void {
 		const { type, id, body } = noteData;
 
 		if (id !== note.id) return;
+		if (type === 'reacted' || type === 'unreacted' || type === 'pollVoted') {
+			bumpRealtimeNoteUpdateRevision(id);
+		}
 
 		switch (type) {
 			case 'reacted': {
@@ -187,6 +362,7 @@ function realtimeSubscribe(props: {
 	onUnmounted(() => {
 		decapture(true);
 		connection.off('_connected_', onStreamConnected);
+		realtimeCaptureDequeue(note);
 	});
 }
 
@@ -195,10 +371,9 @@ export type ReactiveNoteData = {
 	reactionCount: Misskey.entities.Note['reactionCount'];
 	reactionEmojis: Misskey.entities.Note['reactionEmojis'];
 	myReaction: Misskey.entities.Note['myReaction'];
+	myReactions: NonNullable<Misskey.entities.Note['myReactions']>;
 	pollChoices: NonNullable<Misskey.entities.Note['poll']>['choices'];
 };
-
-const noReaction = Symbol();
 
 export function useNoteCapture(props: {
 	note: Misskey.entities.Note;
@@ -225,6 +400,7 @@ export function useNoteCapture(props: {
 		reactionCount: note.reactionCount,
 		reactionEmojis: note.reactionEmojis,
 		myReaction: note.myReaction,
+		myReactions: note.myReactions ?? (note.myReaction ? [note.myReaction] : []),
 		pollChoices: note.poll?.choices ?? [],
 	});
 
@@ -233,14 +409,19 @@ export function useNoteCapture(props: {
 	noteEvents.on(`pollVoted:${note.id}`, onPollVoted);
 
 	// 操作がダブっていないかどうかを簡易的に記録するためのMap
-	const reactionUserMap = new Map<Misskey.entities.User['id'], string | typeof noReaction>();
+	const reactionUserMap = new Map<Misskey.entities.User['id'], Map<string, boolean>>();
 	let latestPollVotedKey: string | null = null;
 
 	function onReacted(ctx: { userId: Misskey.entities.User['id']; reaction: string; emoji?: { name: string; url: string; } | null; }): void {
 		let normalizedName = ctx.reaction.replace(/^:(\w+):$/, ':$1@.:');
 		normalizedName = normalizedName.match('\u200d') ? normalizedName : normalizedName.replace(/\ufe0f/g, '');
-		if (reactionUserMap.has(ctx.userId) && reactionUserMap.get(ctx.userId) === normalizedName) return;
-		reactionUserMap.set(ctx.userId, normalizedName);
+		let userReactions = reactionUserMap.get(ctx.userId);
+		if (userReactions == null) {
+			userReactions = new Map();
+			reactionUserMap.set(ctx.userId, userReactions);
+		}
+		if (userReactions.get(normalizedName) === true) return;
+		userReactions.set(normalizedName, true);
 
 		if (ctx.emoji && !(ctx.emoji.name in $note.reactionEmojis)) {
 			$note.reactionEmojis[ctx.emoji.name] = ctx.emoji.url;
@@ -252,6 +433,9 @@ export function useNoteCapture(props: {
 		$note.reactionCount += 1;
 
 		if ($i && (ctx.userId === $i.id)) {
+			if (!$note.myReactions.includes(normalizedName)) {
+				$note.myReactions.push(normalizedName);
+			}
 			$note.myReaction = normalizedName;
 		}
 	}
@@ -261,8 +445,13 @@ export function useNoteCapture(props: {
 		normalizedName = normalizedName.match('\u200d') ? normalizedName : normalizedName.replace(/\ufe0f/g, '');
 
 		// 確実に一度リアクションされて取り消されている場合のみ処理をとめる（APIで初回読み込み→Streamでアップデート等の場合、reactionUserMapに情報がないため）
-		if (reactionUserMap.has(ctx.userId) && reactionUserMap.get(ctx.userId) === noReaction) return;
-		reactionUserMap.set(ctx.userId, noReaction);
+		let userReactions = reactionUserMap.get(ctx.userId);
+		if (userReactions == null) {
+			userReactions = new Map();
+			reactionUserMap.set(ctx.userId, userReactions);
+		}
+		if (userReactions.get(normalizedName) === false) return;
+		userReactions.set(normalizedName, false);
 
 		const currentCount = $note.reactions[normalizedName] || 0;
 
@@ -271,7 +460,8 @@ export function useNoteCapture(props: {
 		if ($note.reactions[normalizedName] === 0) delete $note.reactions[normalizedName];
 
 		if ($i && (ctx.userId === $i.id)) {
-			$note.myReaction = null;
+			$note.myReactions = $note.myReactions.filter(reaction => reaction !== normalizedName);
+			$note.myReaction = $note.myReactions.at(-1) ?? null;
 		}
 	}
 
@@ -298,14 +488,23 @@ export function useNoteCapture(props: {
 			return;
 		}
 
+		const afterApplyFetchedDiff = () => {
+			reactionUserMap.clear();
+			latestPollVotedKey = null;
+		};
+
 		if ($i && store.s.realtimeMode) {
 			realtimeSubscribe({
 				note,
+				$note,
+				isDeletedRef: props.isDeletedRef,
+				afterApplyFetchedDiff,
 			});
 		} else {
 			pollingSubscribe({
 				note,
 				$note,
+				afterApplyFetchedDiff,
 			});
 		}
 	}

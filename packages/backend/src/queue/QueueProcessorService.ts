@@ -35,6 +35,7 @@ import { ImportCustomEmojisProcessorService } from './processors/ImportCustomEmo
 import { ImportAntennasProcessorService } from './processors/ImportAntennasProcessorService.js';
 import { DeleteAccountProcessorService } from './processors/DeleteAccountProcessorService.js';
 import { TruncateAccountProcessorService } from './processors/TruncateAccountProcessorService.js';
+import { MakePrivateManyProcessorService } from './processors/MakePrivateManyProcessorService.js';
 import { ExportFavoritesProcessorService } from './processors/ExportFavoritesProcessorService.js';
 import { CleanRemoteFilesProcessorService } from './processors/CleanRemoteFilesProcessorService.js';
 import { DeleteFileProcessorService } from './processors/DeleteFileProcessorService.js';
@@ -43,6 +44,8 @@ import { TickChartsProcessorService } from './processors/TickChartsProcessorServ
 import { ResyncChartsProcessorService } from './processors/ResyncChartsProcessorService.js';
 import { CleanChartsProcessorService } from './processors/CleanChartsProcessorService.js';
 import { CheckExpiredMutingsProcessorService } from './processors/CheckExpiredMutingsProcessorService.js';
+import { ArchiveAnnouncementProcessorService } from './processors/ArchiveAnnouncementProcessorService.js';
+import type { ArchiveAnnouncementJobData } from './types.js';
 import { BakeBufferedReactionsProcessorService } from './processors/BakeBufferedReactionsProcessorService.js';
 import { CleanProcessorService } from './processors/CleanProcessorService.js';
 import { AggregateRetentionProcessorService } from './processors/AggregateRetentionProcessorService.js';
@@ -53,6 +56,12 @@ import { CleanExpiredRemoteFilesProcessorService } from './processors/CleanExpir
 import { ReDownloadRemoteFileProcessorService } from './processors/ReDownloadRemoteFileProcessorService.js';
 import { ScheduledNoteDeleteProcessorService } from './processors/ScheduledNoteDeleteProcessorService.js';
 import { CleanExpiredMultipartUploadsProcessorService } from './processors/CleanExpiredMultipartUploadsProcessorService.js';
+import { CleanFollowHistoryProcessorService } from './processors/CleanFollowHistoryProcessorService.js';
+import { UpdateIpIntelligenceProcessorService } from './processors/UpdateIpIntelligenceProcessorService.js';
+import { BackfillRemoteRegisteredAtProcessorService } from './processors/BackfillRemoteRegisteredAtProcessorService.js';
+import { LlmJobProcessorService } from './processors/LlmJobProcessorService.js';
+import { BackfillRemoteAvatarDecorationMetadataProcessorService } from './processors/BackfillRemoteAvatarDecorationMetadataProcessorService.js';
+import { CheckTempuraReleaseProcessorService } from './processors/CheckTempuraReleaseProcessorService.js';
 
 // ref. https://github.com/misskey-dev/misskey/pull/7635#issue-971097019
 function httpRelatedBackoff(attemptsMade: number) {
@@ -94,6 +103,9 @@ export class QueueProcessorService implements OnApplicationShutdown {
 	private endedPollNotificationQueueWorker: Bull.Worker;
 	private postScheduledNoteQueueWorker: Bull.Worker;
 	private scheduledNoteDeleteQueueWorker: Bull.Worker;
+	private backfillQueueWorker: Bull.Worker;
+	private truncateAccountQueueWorker: Bull.Worker;
+	private llmQueueWorker: Bull.Worker;
 
 	constructor(
 		@Inject(DI.config)
@@ -125,6 +137,7 @@ export class QueueProcessorService implements OnApplicationShutdown {
 		private importAntennasProcessorService: ImportAntennasProcessorService,
 		private deleteAccountProcessorService: DeleteAccountProcessorService,
 		private truncateAccountProcessorService: TruncateAccountProcessorService,
+		private makePrivateManyProcessorService: MakePrivateManyProcessorService,
 		private deleteFileProcessorService: DeleteFileProcessorService,
 		private cleanRemoteFilesProcessorService: CleanRemoteFilesProcessorService,
 		private relationshipProcessorService: RelationshipProcessorService,
@@ -133,6 +146,7 @@ export class QueueProcessorService implements OnApplicationShutdown {
 		private cleanChartsProcessorService: CleanChartsProcessorService,
 		private aggregateRetentionProcessorService: AggregateRetentionProcessorService,
 		private checkExpiredMutingsProcessorService: CheckExpiredMutingsProcessorService,
+		private archiveAnnouncementProcessorService: ArchiveAnnouncementProcessorService,
 		private bakeBufferedReactionsProcessorService: BakeBufferedReactionsProcessorService,
 		private checkModeratorsActivityProcessorService: CheckModeratorsActivityProcessorService,
 		private cleanProcessorService: CleanProcessorService,
@@ -141,6 +155,12 @@ export class QueueProcessorService implements OnApplicationShutdown {
 		private reDownloadRemoteFileProcessorService: ReDownloadRemoteFileProcessorService,
 		private scheduledNoteDeleteProcessorService: ScheduledNoteDeleteProcessorService,
 		private cleanExpiredMultipartUploadsProcessorService: CleanExpiredMultipartUploadsProcessorService,
+		private updateIpIntelligenceProcessorService: UpdateIpIntelligenceProcessorService,
+		private cleanFollowHistoryProcessorService: CleanFollowHistoryProcessorService,
+		private backfillRemoteRegisteredAtProcessorService: BackfillRemoteRegisteredAtProcessorService,
+		private llmJobProcessorService: LlmJobProcessorService,
+		private backfillRemoteAvatarDecorationMetadataProcessorService: BackfillRemoteAvatarDecorationMetadataProcessorService,
+		private checkTempuraReleaseProcessorService: CheckTempuraReleaseProcessorService,
 	) {
 		this.logger = this.queueLoggerService.logger;
 
@@ -180,12 +200,17 @@ export class QueueProcessorService implements OnApplicationShutdown {
 					case 'cleanCharts': return this.cleanChartsProcessorService.process();
 					case 'aggregateRetention': return this.aggregateRetentionProcessorService.process();
 					case 'checkExpiredMutings': return this.checkExpiredMutingsProcessorService.process();
+					case 'archiveAnnouncement': return this.archiveAnnouncementProcessorService.process(job as Bull.Job<ArchiveAnnouncementJobData>);
 					case 'bakeBufferedReactions': return this.bakeBufferedReactionsProcessorService.process();
 					case 'checkModeratorsActivity': return this.checkModeratorsActivityProcessorService.process();
 					case 'clean': return this.cleanProcessorService.process();
 					case 'cleanRemoteNotes': return this.cleanRemoteNotesProcessorService.process(job);
 					case 'CleanExpiredRemoteFiles': return this.cleanExpiredRemoteFilesProcessorService.process();
 					case 'cleanExpiredMultipartUploads': return this.cleanExpiredMultipartUploadsProcessorService.process();
+					case 'updateIpIntelligence': return this.updateIpIntelligenceProcessorService.process();
+					case 'checkTempuraRelease': return this.checkTempuraReleaseProcessorService.process();
+					case 'cleanFollowHistory': return this.cleanFollowHistoryProcessorService.process();
+					case 'cleanLlmJobs': return this.llmJobProcessorService.processCleanup();
 					default: throw new Error(`unrecognized job type ${job.name} for system`);
 				}
 			};
@@ -240,7 +265,9 @@ export class QueueProcessorService implements OnApplicationShutdown {
 					case 'importCustomEmojis': return this.importCustomEmojisProcessorService.process(job);
 					case 'importAntennas': return this.importAntennasProcessorService.process(job);
 					case 'deleteAccount': return this.deleteAccountProcessorService.process(job);
+					// 専用キューへの分離前に db キューへ投入された滞留ジョブの互換経路
 					case 'truncateAccount': return this.truncateAccountProcessorService.process(job);
+					case 'makePrivateMany': return this.makePrivateManyProcessorService.process(job);
 					default: throw new Error(`unrecognized job type ${job.name} for db`);
 				}
 			};
@@ -563,6 +590,113 @@ export class QueueProcessorService implements OnApplicationShutdown {
 			autorun: false,
 		});
 		//#endregion
+
+		//#region backfill
+		{
+			const logger = this.logger.createSubLogger('backfill');
+
+			this.backfillQueueWorker = new Bull.Worker(QUEUE.BACKFILL, (job) => {
+				return runQueueJob(
+					this.telemetryService,
+					'Queue: Backfill: ' + job.name,
+					() => {
+						switch (job.name) {
+							case 'backfillRemoteRegisteredAt': return this.backfillRemoteRegisteredAtProcessorService.process();
+							case 'backfillRemoteAvatarDecorationMetadata': return this.backfillRemoteAvatarDecorationMetadataProcessorService.process();
+							default: return Promise.reject(new Error(`unrecognized job type ${job.name} for backfill`));
+						}
+					},
+					err => {
+						logger.error(`failed(${err.name}: ${err.message}) id=${job.id}`, { job: renderJob(job), e: renderError(err) });
+						this.telemetryService.captureMessage(`Queue: Backfill: ${job.name}: ${err.name}: ${err.message}`, {
+							level: 'error',
+							extra: { job, err },
+						});
+					},
+				);
+			}, {
+				...baseWorkerOptions(this.config, QUEUE.BACKFILL),
+				autorun: false,
+			});
+
+			this.backfillQueueWorker
+				.on('active', (job) => logger.debug(`active id=${job.id}`))
+				.on('completed', (job, result) => logger.debug(`completed(${result}) id=${job.id}`))
+				.on('error', (err: Error) => logger.error(`error ${err.name}: ${err.message}`, { e: renderError(err) }))
+				.on('stalled', (jobId) => logger.warn(`stalled id=${jobId}`));
+		}
+		//#endregion
+
+		//#region truncateAccount
+		{
+			const logger = this.logger.createSubLogger('truncateAccount');
+
+			this.truncateAccountQueueWorker = new Bull.Worker(QUEUE.TRUNCATE_ACCOUNT, (job) => {
+				return runQueueJob(
+					this.telemetryService,
+					'Queue: TruncateAccount: ' + job.name,
+					() => {
+						switch (job.name) {
+							case 'truncateAccount': return this.truncateAccountProcessorService.process(job);
+							default: return Promise.reject(new Error(`unrecognized job type ${job.name} for truncateAccount`));
+						}
+					},
+					err => {
+						logger.error(`failed(${err.name}: ${err.message}) id=${job.id}`, { job: renderJob(job), e: renderError(err) });
+						this.telemetryService.captureMessage(`Queue: TruncateAccount: ${job.name}: ${err.name}: ${err.message}`, {
+							level: 'error',
+							extra: { job, err },
+						});
+					},
+				);
+			}, {
+				...baseWorkerOptions(this.config, QUEUE.TRUNCATE_ACCOUNT),
+				autorun: false,
+			});
+
+			this.truncateAccountQueueWorker
+				.on('active', (job) => logger.debug(`active id=${job.id}`))
+				.on('completed', (job, result) => logger.debug(`completed(${result}) id=${job.id}`))
+				.on('error', (err: Error) => logger.error(`error ${err.name}: ${err.message}`, { e: renderError(err) }))
+				.on('stalled', (jobId) => logger.warn(`stalled id=${jobId}`));
+		}
+		//#endregion
+
+		//#region llm
+		{
+			const logger = this.logger.createSubLogger('llm');
+
+			this.llmQueueWorker = new Bull.Worker(QUEUE.LLM, (job) => {
+				return runQueueJob(
+					this.telemetryService,
+					'Queue: LLM',
+					() => this.llmJobProcessorService.process(job),
+					err => {
+						logger.error(`failed(${err.name}: ${err.message}) id=${job.id}`, { e: renderError(err) });
+						this.telemetryService.captureMessage(`Queue: LLM: ${err.name}: ${err.message}`, {
+							level: 'error',
+							extra: { err },
+						});
+					},
+				);
+			}, {
+				...baseWorkerOptions(this.config, QUEUE.LLM),
+				autorun: false,
+				concurrency: 4,
+				maxStalledCount: 0,
+				limiter: {
+					max: 4,
+					duration: 1000,
+				},
+			});
+
+			this.llmQueueWorker
+				.on('active', (job) => logger.debug(`active id=${job.id}`))
+				.on('completed', (job) => logger.debug(`completed id=${job.id}`))
+				.on('error', (err: Error) => logger.error(`error ${err.name}: ${err.message}`, { e: renderError(err) }))
+				.on('stalled', (jobId) => logger.warn(`stalled id=${jobId}`));
+		}
+		//#endregion
 	}
 
 	@bindThis
@@ -579,6 +713,9 @@ export class QueueProcessorService implements OnApplicationShutdown {
 			this.endedPollNotificationQueueWorker.run(),
 			this.postScheduledNoteQueueWorker.run(),
 			this.scheduledNoteDeleteQueueWorker.run(),
+			this.backfillQueueWorker.run(),
+			this.truncateAccountQueueWorker.run(),
+			this.llmQueueWorker.run(),
 		]);
 	}
 
@@ -596,6 +733,9 @@ export class QueueProcessorService implements OnApplicationShutdown {
 			this.endedPollNotificationQueueWorker.close(),
 			this.postScheduledNoteQueueWorker.close(),
 			this.scheduledNoteDeleteQueueWorker.close(),
+			this.backfillQueueWorker.close(),
+			this.truncateAccountQueueWorker.close(),
+			this.llmQueueWorker.close(),
 		]);
 	}
 

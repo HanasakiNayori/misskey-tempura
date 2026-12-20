@@ -29,7 +29,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 					<span v-else-if="usernameState === 'max-range'" style="color: var(--MI_THEME-error)"><i class="ti ti-alert-triangle ti-fw"></i> {{ i18n.ts.tooLong }}</span>
 				</template>
 			</MkInput>
-			<MkInput v-show="instance.emailRequiredForSignup && !props.skipEmailAuth" v-model="email" :debounce="true" type="email" :spellcheck="false" data-testid="signup-email" @update:modelValue="onChangeEmail">
+			<MkInput v-show="instance.emailRequiredForSignup && !props.skipEmailAuth" v-model="email" :debounce="true" type="email" :spellcheck="false" data-testid="signup-email" @change="onInputEmail" @update:modelValue="onChangeEmail">
 				<template #label>{{ i18n.ts.emailAddress }} <div v-tooltip:dialog="i18n.ts._signup.emailAddressInfo" class="_button _help"><i class="ti ti-help-circle"></i></div></template>
 				<template #prefix><i class="ti ti-mail"></i></template>
 				<template #caption>
@@ -70,6 +70,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<MkCaptcha v-if="instance.enableMcaptcha" ref="mcaptcha" v-model="mCaptchaResponse" :class="$style.captcha" provider="mcaptcha" :sitekey="instance.mcaptchaSiteKey" :instanceUrl="instance.mcaptchaInstanceUrl"/>
 			<MkCaptcha v-if="instance.enableRecaptcha" ref="recaptcha" v-model="reCaptchaResponse" :class="$style.captcha" provider="recaptcha" :sitekey="instance.recaptchaSiteKey"/>
 			<MkCaptcha v-if="instance.enableTurnstile" ref="turnstile" v-model="turnstileResponse" :class="$style.captcha" provider="turnstile" :sitekey="instance.turnstileSiteKey"/>
+			<MkCaptcha v-if="instance.enableCap" ref="cap" v-model="capResponse" :class="$style.captcha" provider="cap" :sitekey="instance.capSiteKey" :instanceUrl="instance.capInstanceUrl"/>
 			<MkCaptcha v-if="instance.enableTestcaptcha" ref="testcaptcha" v-model="testcaptchaResponse" :class="$style.captcha" provider="testcaptcha" :sitekey="null"/>
 			<MkButton type="submit" :disabled="shouldDisableSubmitting" large gradate rounded data-testid="signup-submit" style="margin: 0 auto;">
 				<template v-if="submitting">
@@ -83,7 +84,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { ref, computed } from 'vue';
+import { ref, computed, onBeforeUnmount } from 'vue';
 import { toUnicode } from 'punycode.js';
 import * as Misskey from 'misskey-js';
 import * as config from '@@/js/config.js';
@@ -123,6 +124,7 @@ const hcaptcha = ref<Captcha | undefined>();
 const mcaptcha = ref<Captcha | undefined>();
 const recaptcha = ref<Captcha | undefined>();
 const turnstile = ref<Captcha | undefined>();
+const cap = ref<Captcha | undefined>();
 const testcaptcha = ref<Captcha | undefined>();
 
 const username = ref<string>('');
@@ -147,20 +149,23 @@ const hCaptchaResponse = ref<string | null>(null);
 const mCaptchaResponse = ref<string | null>(null);
 const reCaptchaResponse = ref<string | null>(null);
 const turnstileResponse = ref<string | null>(null);
+const capResponse = ref<string | null>(null);
 const testcaptchaResponse = ref<string | null>(null);
-const usernameAbortController = ref<null | AbortController>(null);
-const emailAbortController = ref<null | AbortController>(null);
+let usernameAbortController: AbortController | null = null;
+let emailAbortController: AbortController | null = null;
+let emailValidationDebounceTimer: number | null = null;
 
 const canSubmitForm = computed(() => {
 	if (usernameState.value !== 'ok') return false;
 	if (instance.emailRequiredForSignup && !props.skipEmailAuth && emailState.value !== 'ok') return false;
 	if (passwordStrength.value === 'low' || passwordStrength.value === '') return false;
 	if (passwordRetypeState.value !== 'match') return false;
-	if (instance.enableHcaptcha && hCaptchaResponse.value === '') return false;
-	if (instance.enableMcaptcha && mCaptchaResponse.value === '') return false;
-	if (instance.enableRecaptcha && reCaptchaResponse.value === '') return false;
-	if (instance.enableTurnstile && turnstileResponse.value === '') return false;
-	if (instance.enableTestcaptcha && testcaptchaResponse.value === '') return false;
+	if (instance.enableHcaptcha && !hCaptchaResponse.value) return false;
+	if (instance.enableMcaptcha && !mCaptchaResponse.value) return false;
+	if (instance.enableRecaptcha && !reCaptchaResponse.value) return false;
+	if (instance.enableTurnstile && !turnstileResponse.value) return false;
+	if (instance.enableCap && !capResponse.value) return false;
+	if (instance.enableTestcaptcha && !testcaptchaResponse.value) return false;
 	return true;
 });
 
@@ -198,6 +203,10 @@ function getPasswordStrength(source: string): number {
 }
 
 function onChangeUsername(): void {
+	// 前の値の問い合わせの結果で状態を上書きしないよう中断する
+	usernameAbortController?.abort();
+	usernameAbortController = null;
+
 	if (username.value === '') {
 		usernameState.value = null;
 		return;
@@ -216,52 +225,83 @@ function onChangeUsername(): void {
 		}
 	}
 
-	if (usernameAbortController.value != null) {
-		usernameAbortController.value.abort();
-	}
 	usernameState.value = 'wait';
-	usernameAbortController.value = new AbortController();
+	const abortController = new AbortController();
+	usernameAbortController = abortController;
 
 	misskeyApi('username/available', {
 		username: username.value,
-	}, undefined, usernameAbortController.value.signal).then(result => {
+	}, undefined, abortController.signal).then(result => {
+		if (abortController.signal.aborted) return;
 		usernameState.value = result.available ? 'ok' : 'unavailable';
 	}).catch((err) => {
+		if (abortController.signal.aborted) return;
 		if (err.name !== 'AbortError') {
 			usernameState.value = 'error';
 		}
 	});
 }
 
+// 入力欄は debounce されていて email が更新されるのは遅延後なので、
+// それまでの間に前のアドレスの確認結果で送信できてしまわないよう、打鍵の時点で状態をクリアする
+function onInputEmail(ev: Event): void {
+	// type="email" は前後の空白を取り除くので、打鍵しても値が変わらないことがある。
+	// その場合は update:modelValue が来ないので、状態を維持するか、クリア済みならここで確認し直す
+	if ((ev.target as HTMLInputElement).value === email.value) {
+		if (emailState.value === null) onChangeEmail();
+		return;
+	}
+
+	cancelEmailValidation();
+	emailState.value = null;
+}
+
+function cancelEmailValidation(): void {
+	if (emailValidationDebounceTimer != null) {
+		window.clearTimeout(emailValidationDebounceTimer);
+		emailValidationDebounceTimer = null;
+	}
+	emailAbortController?.abort();
+	emailAbortController = null;
+}
+
 function onChangeEmail(): void {
+	// 前の値の問い合わせの結果で状態を上書きしないよう中断する
+	cancelEmailValidation();
+
 	if (email.value === '') {
 		emailState.value = null;
 		return;
 	}
 
-	if (emailAbortController.value != null) {
-		emailAbortController.value.abort();
-	}
 	emailState.value = 'wait';
-	emailAbortController.value = new AbortController();
+	emailValidationDebounceTimer = window.setTimeout(() => {
+		emailValidationDebounceTimer = null;
+		const abortController = new AbortController();
+		emailAbortController = abortController;
 
-	misskeyApi('email-address/available', {
-		emailAddress: email.value,
-	}, undefined, emailAbortController.value.signal).then(result => {
-		emailState.value = result.available ? 'ok' :
-			result.reason === 'used' ? 'unavailable:used' :
-			result.reason === 'format' ? 'unavailable:format' :
-			result.reason === 'disposable' ? 'unavailable:disposable' :
-			result.reason === 'banned' ? 'unavailable:banned' :
-			result.reason === 'mx' ? 'unavailable:mx' :
-			result.reason === 'smtp' ? 'unavailable:smtp' :
-			'unavailable';
-	}).catch((err) => {
-		if (err.name !== 'AbortError') {
-			emailState.value = 'error';
-		}
-	});
+		misskeyApi('email-address/available', {
+			emailAddress: email.value,
+		}, undefined, abortController.signal).then(result => {
+			if (abortController.signal.aborted) return;
+			emailState.value = result.available ? 'ok' :
+				result.reason === 'used' ? 'unavailable:used' :
+				result.reason === 'format' ? 'unavailable:format' :
+				result.reason === 'disposable' ? 'unavailable:disposable' :
+				result.reason === 'banned' ? 'unavailable:banned' :
+				result.reason === 'mx' ? 'unavailable:mx' :
+				result.reason === 'smtp' ? 'unavailable:smtp' :
+				'unavailable';
+		}).catch((err) => {
+			if (abortController.signal.aborted) return;
+			if (err.name !== 'AbortError') {
+				emailState.value = 'error';
+			}
+		});
+	}, 500);
 }
+
+onBeforeUnmount(cancelEmailValidation);
 
 function onChangePassword(): void {
 	if (password.value === '') {
@@ -292,6 +332,7 @@ async function onSubmit(): Promise<void> {
 	}
 
 	if (submitting.value) return;
+	if (instance.emailRequiredForSignup && !props.skipEmailAuth && emailState.value !== 'ok') return;
 	submitting.value = true;
 
 	const signupPayload: Misskey.entities.SignupRequest = {
@@ -304,6 +345,7 @@ async function onSubmit(): Promise<void> {
 		'm-captcha-response': mCaptchaResponse.value,
 		'g-recaptcha-response': reCaptchaResponse.value,
 		'turnstile-response': turnstileResponse.value,
+		'cap-response': capResponse.value,
 		'testcaptcha-response': testcaptchaResponse.value,
 	};
 
@@ -335,7 +377,7 @@ async function onSubmit(): Promise<void> {
 				text: i18n.tsx._signup.emailSent({ email: email.value }),
 			});
 			emit('signupEmailPending');
-		} else if (instance.approvalRequiredForSignup && !props.skipApproval && ( (instance.emailRequiredForSignup && props.skipEmailAuth) || !instance.emailRequiredForSignup )) {
+		} else if (res.status === 204 || (instance.approvalRequiredForSignup && !props.skipApproval && ( (instance.emailRequiredForSignup && props.skipEmailAuth) || !instance.emailRequiredForSignup ))) {
 			os.alert({
 				type: 'success',
 				title: i18n.ts._signup.almostThere,
@@ -368,6 +410,7 @@ function onSignupApiError(res: Response | null, errorBody: any) {
 	mcaptcha.value?.reset?.();
 	recaptcha.value?.reset?.();
 	turnstile.value?.reset?.();
+	cap.value?.reset?.();
 	testcaptcha.value?.reset?.();
 
 	if (res?.status === 429 || errorBody?.error?.message === 'Too Many Requests') {
@@ -375,6 +418,12 @@ function onSignupApiError(res: Response | null, errorBody: any) {
 			type: 'error',
 			title: i18n.ts.signupRateLimited,
 			text: i18n.ts.signupRateLimitedDescription,
+		});
+	} else if (res?.status === 403 && errorBody?.message === 'SIGNUP_RESTRICTED_BY_NETWORK') {
+		os.alert({
+			type: 'error',
+			title: i18n.ts._signupIpRestriction.blockedTitle,
+			text: i18n.ts._signupIpRestriction.blockedDescription,
 		});
 	} else {
 		os.alert({

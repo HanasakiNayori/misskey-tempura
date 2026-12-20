@@ -166,6 +166,7 @@ export type SignupRequest = {
 	'g-recaptcha-response'?: string | null;
 	'turnstile-response'?: string | null;
 	'm-captcha-response'?: string | null;
+	'cap-response'?: string | null;
 	'testcaptcha-response'?: string | null;
 };
 
@@ -177,20 +178,29 @@ export type SignupPendingRequest = {
 	code: string;
 };
 
-export type SignupPendingResponse = {
-	id: User['id'],
-	i: string,
-};
+export type SignupPendingResponse =
+	| {
+		id: User['id'],
+		i: string,
+		deviceToken?: string,
+	}
+	| {
+		pendingApproval: true,
+	};
 
 export type SigninFlowRequest = {
 	username: string;
 	password?: string;
 	token?: string;
 	credential?: AuthenticationResponseJSON;
+	deviceToken?: string;
+	challengeId?: string;
+	emailCode?: string;
 	'hcaptcha-response'?: string | null;
 	'g-recaptcha-response'?: string | null;
 	'turnstile-response'?: string | null;
 	'm-captcha-response'?: string | null;
+	'cap-response'?: string | null;
 	'testcaptcha-response'?: string | null;
 };
 
@@ -198,6 +208,7 @@ export type SigninFlowResponse = {
 	finished: true;
 	id: User['id'];
 	i: string;
+	deviceToken?: string;
 } | {
 	finished: false;
 	next: 'captcha' | 'password' | 'totp';
@@ -205,11 +216,16 @@ export type SigninFlowResponse = {
 	finished: false;
 	next: 'passkey';
 	authRequest: PublicKeyCredentialRequestOptionsJSON;
+} | {
+	finished: false;
+	next: 'emailCode';
+	challengeId: string;
 };
 
 export type SigninWithPasskeyRequest = {
 	credential?: AuthenticationResponseJSON;
 	context?: string;
+	deviceToken?: string;
 };
 
 export type SigninWithPasskeyInitResponse = {

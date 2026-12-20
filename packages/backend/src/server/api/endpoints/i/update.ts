@@ -7,15 +7,15 @@ import RE2 from 're2';
 import * as mfm from 'mfm-js';
 import { Inject, Injectable } from '@nestjs/common';
 import ms from 'ms';
-import * as htmlParser from 'node-html-parser';
-import { extractCustomEmojisFromMfm } from '@/misc/extract-custom-emojis-from-mfm.js';
+import { collectProfileEmojis } from '@/misc/collect-profile-emojis.js';
 import { extractHashtags } from '@/misc/extract-hashtags.js';
 import * as Acct from '@/misc/acct.js';
-import type { UsersRepository, DriveFilesRepository, MiMeta, UserProfilesRepository, PagesRepository } from '@/models/_.js';
+import type { UsersRepository, DriveFilesRepository, MiMeta, UserProfilesRepository, PagesRepository, UserListsRepository } from '@/models/_.js';
 import type { MiLocalUser, MiUser } from '@/models/User.js';
-import { birthdaySchema, listenbrainzSchema, descriptionSchema, followedMessageSchema, locationSchema, nameSchema } from '@/models/User.js';
+import { birthdaySchema, listenbrainzSchema, descriptionSchema, fieldNameSchema, fieldValueSchema, followedMessageSchema, locationSchema, nameSchema } from '@/models/User.js';
+import { MAX_USER_EMOJIS } from '@/const.js';
 import type { MiUserProfile } from '@/models/UserProfile.js';
-import { normalizeForSearch } from '@/misc/normalize-for-search.js';
+import { normalizeTag } from '@/misc/normalize-tag.js';
 import { langmap } from '@/misc/langmap.js';
 import { Endpoint } from '@/server/api/endpoint-base.js';
 import { UserEntityService } from '@/core/entities/UserEntityService.js';
@@ -31,10 +31,10 @@ import { RemoteUserResolveService } from '@/core/RemoteUserResolveService.js';
 import { DriveFileEntityService } from '@/core/entities/DriveFileEntityService.js';
 import { HttpRequestService } from '@/core/HttpRequestService.js';
 import type { Config } from '@/config.js';
-import { safeForSql } from '@/misc/safe-for-sql.js';
-import { AvatarDecorationService } from '@/core/AvatarDecorationService.js';
+import { AvatarDecorationService, isImportedAvatarDecoration } from '@/core/AvatarDecorationService.js';
 import { notificationRecieveConfig } from '@/models/json-schema/user.js';
 import { receiveSpecifiedNotesFromVisibilities } from '@/types.js';
+import { parseUntrustedHtml } from '@/misc/parse-untrusted-html.js';
 import { ApiLoggerService } from '../../ApiLoggerService.js';
 import { ApiError } from '../../error.js';
 
@@ -51,6 +51,12 @@ export const meta = {
 	},
 
 	errors: {
+		noSuchUserList: {
+			message: 'No such user list.',
+			code: 'NO_SUCH_USER_LIST',
+			id: 'a9c8e1f2-3b4d-4c5e-9f6a-7b8c9d0e1f2a',
+		},
+
 		noSuchAvatar: {
 			message: 'No such avatar file.',
 			code: 'NO_SUCH_AVATAR',
@@ -75,6 +81,18 @@ export const meta = {
 			id: '75aedb19-2afd-4e6d-87fc-67941256fa60',
 		},
 
+		avatarIsSensitive: {
+			message: 'The file specified as an avatar is marked as sensitive.',
+			code: 'AVATAR_IS_SENSITIVE',
+			id: '71bb5e53-4742-4609-b465-36081e131208',
+		},
+
+		bannerIsSensitive: {
+			message: 'The file specified as a banner is marked as sensitive.',
+			code: 'BANNER_IS_SENSITIVE',
+			id: 'e148b34c-9f33-4300-93e0-7817008fb366',
+		},
+
 		noSuchPage: {
 			message: 'No such page.',
 			code: 'NO_SUCH_PAGE',
@@ -91,6 +109,20 @@ export const meta = {
 			message: 'Too many muted words.',
 			code: 'TOO_MANY_MUTED_WORDS',
 			id: '010665b1-a211-42d2-bc64-8f6609d79785',
+		},
+
+		invalidInstanceHost: {
+			message: 'Invalid instance host.',
+			code: 'INVALID_INSTANCE_HOST',
+			id: '76f19352-0faa-479b-a112-ef81fcc645b4',
+			httpStatusCode: 422,
+		},
+
+		cannotBlockLocalInstance: {
+			message: 'You cannot block the local instance.',
+			code: 'CANNOT_BLOCK_LOCAL_INSTANCE',
+			id: '78957968-8b0a-42d0-be0a-869b6f52772c',
+			httpStatusCode: 422,
 		},
 
 		noSuchUser: {
@@ -137,6 +169,9 @@ const muteWords = { type: 'array', items: { oneOf: [
 	{ type: 'string' },
 ] } } as const;
 
+/** 上限は30日程度にしておく */
+const FOLLOW_APPROVAL_MAX_SECONDS = 30 * 24 * 60 * 60;
+
 export const paramDef = {
 	type: 'object',
 	properties: {
@@ -156,6 +191,7 @@ export const paramDef = {
 				flipH: { type: 'boolean', nullable: true },
 				offsetX: { type: 'number', nullable: true, maximum: 0.25, minimum: -0.25 },
 				offsetY: { type: 'number', nullable: true, maximum: 0.25, minimum: -0.25 },
+				showBehind: { type: 'boolean', nullable: true },
 			},
 			required: ['id'],
 		} },
@@ -167,8 +203,8 @@ export const paramDef = {
 			items: {
 				type: 'object',
 				properties: {
-					name: { type: 'string' },
-					value: { type: 'string' },
+					name: fieldNameSchema,
+					value: fieldValueSchema,
 				},
 				required: ['name', 'value'],
 			},
@@ -206,6 +242,8 @@ export const paramDef = {
 			required: ['disableRss', 'disableAtom', 'disableJson'],
 		},
 		receiveSpecifiedNotesFrom: { type: 'string', enum: receiveSpecifiedNotesFromVisibilities },
+		followApprovalLocalSeconds: { type: 'integer', nullable: true, minimum: 0, maximum: FOLLOW_APPROVAL_MAX_SECONDS },
+		followApprovalRemoteSeconds: { type: 'integer', nullable: true, minimum: 0, maximum: FOLLOW_APPROVAL_MAX_SECONDS },
 		noCrawle: { type: 'boolean' },
 		preventAiLearning: { type: 'boolean' },
 		requireSigninToViewContents: { type: 'boolean' },
@@ -224,6 +262,9 @@ export const paramDef = {
 		mutedWords: muteWords,
 		hardMutedWords: muteWords,
 		mutedInstances: { type: 'array', items: {
+			type: 'string',
+		} },
+		blockedInstances: { type: 'array', maxItems: 1000, items: {
 			type: 'string',
 		} },
 		notificationRecieveConfig: {
@@ -285,6 +326,9 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 
 		@Inject(DI.pagesRepository)
 		private pagesRepository: PagesRepository,
+
+		@Inject(DI.userListsRepository)
+		private userListsRepository: UserListsRepository,
 
 		private userEntityService: UserEntityService,
 		private driveFileEntityService: DriveFileEntityService,
@@ -363,6 +407,30 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				}
 			}
 
+			const normalizeInstanceHosts = (hosts: string[]): string[] => {
+				const normalized = new Set<string>();
+
+				for (const value of hosts) {
+					const input = value.trim().toLowerCase().replace(/\.$/, '');
+					if (input.length === 0) continue;
+					if (/[\\/?#]/.test(input)) {
+						throw new ApiError(meta.errors.invalidInstanceHost);
+					}
+
+					const host = this.utilityService.toPuny(input);
+					if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/.test(host)) {
+						throw new ApiError(meta.errors.invalidInstanceHost);
+					}
+					if (this.utilityService.isSelfHost(host)) {
+						throw new ApiError(meta.errors.cannotBlockLocalInstance);
+					}
+
+					normalized.add(host);
+				}
+
+				return [...normalized];
+			};
+
 			if (ps.mutedWords !== undefined) {
 				policies ??= await this.roleService.getUserPolicies(user.id);
 				checkMuteWordCount(ps.mutedWords, policies.wordMuteLimit);
@@ -378,7 +446,36 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				profileUpdates.hardMutedWords = ps.hardMutedWords;
 			}
 			if (ps.mutedInstances !== undefined) profileUpdates.mutedInstances = ps.mutedInstances;
-			if (ps.notificationRecieveConfig !== undefined) profileUpdates.notificationRecieveConfig = ps.notificationRecieveConfig;
+			if (ps.blockedInstances !== undefined) profileUpdates.blockedInstances = normalizeInstanceHosts(ps.blockedInstances);
+			if (ps.notificationRecieveConfig !== undefined) {
+				// リスト指定の通知受信設定は自分のリストだけ参照できるようにする。
+				// 他人の非公開リストを指定すると、通知の有無からメンバー是否を推測できる (IDOR)。
+				// ただし同じ通知種別で保存済みのリスト参照は検証しない。
+				// 参照先のリストが後から削除されても設定の更新ができなくなるのを防ぐため。
+				// 種別が違えば検証対象にするので、検証導入前に紛れ込んだ他人のリストを
+				// 別の通知種別へ拡散させることはできない。
+				const existingRefs = new Set<string>();
+				for (const [type, config] of Object.entries(profile.notificationRecieveConfig ?? {})) {
+					if (config != null && typeof config === 'object' && 'type' in config && config.type === 'list' && 'userListId' in config && typeof (config as { userListId?: unknown }).userListId === 'string') {
+						existingRefs.add(`${type}:${(config as { userListId: string }).userListId}`);
+					}
+				}
+				const listIds = new Set<string>();
+				for (const [type, config] of Object.entries(ps.notificationRecieveConfig)) {
+					if (config != null && typeof config === 'object' && 'type' in config && config.type === 'list' && 'userListId' in config && typeof config.userListId === 'string') {
+						if (!existingRefs.has(`${type}:${config.userListId}`)) {
+							listIds.add(config.userListId);
+						}
+					}
+				}
+				for (const listId of listIds) {
+					const list = await this.userListsRepository.findOneBy({ id: listId, userId: user.id });
+					if (list == null) {
+						throw new ApiError(meta.errors.noSuchUserList);
+					}
+				}
+				profileUpdates.notificationRecieveConfig = ps.notificationRecieveConfig;
+			}
 			if (typeof ps.isLocked === 'boolean') updates.isLocked = ps.isLocked;
 			if (typeof ps.isExplorable === 'boolean') updates.isExplorable = ps.isExplorable;
 			if (typeof ps.hideOnlineStatus === 'boolean') updates.hideOnlineStatus = ps.hideOnlineStatus;
@@ -403,6 +500,8 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				profileUpdates.webFeedFilter = { disableRss, disableAtom, disableJson };
 			}
 			if (typeof ps.receiveSpecifiedNotesFrom === 'string') profileUpdates.receiveSpecifiedNotesFrom = ps.receiveSpecifiedNotesFrom;
+			if (ps.followApprovalLocalSeconds !== undefined) profileUpdates.followApprovalLocalSeconds = ps.followApprovalLocalSeconds;
+			if (ps.followApprovalRemoteSeconds !== undefined) profileUpdates.followApprovalRemoteSeconds = ps.followApprovalRemoteSeconds;
 			if (typeof ps.noCrawle === 'boolean') profileUpdates.noCrawle = ps.noCrawle;
 			if (typeof ps.preventAiLearning === 'boolean') profileUpdates.preventAiLearning = ps.preventAiLearning;
 			if (typeof ps.requireSigninToViewContents === 'boolean') updates.requireSigninToViewContents = ps.requireSigninToViewContents;
@@ -427,6 +526,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 
 				if (avatar == null || avatar.userId !== user.id) throw new ApiError(meta.errors.noSuchAvatar);
 				if (!avatar.type.startsWith('image/')) throw new ApiError(meta.errors.avatarNotAnImage);
+				if (avatar.isSensitive) throw new ApiError(meta.errors.avatarIsSensitive);
 
 				updates.avatarId = avatar.id;
 				updates.avatarUrl = this.driveFileEntityService.getPublicUrl(avatar, 'avatar');
@@ -445,6 +545,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 
 				if (banner == null || banner.userId !== user.id) throw new ApiError(meta.errors.noSuchBanner);
 				if (!banner.type.startsWith('image/')) throw new ApiError(meta.errors.bannerNotAnImage);
+				if (banner.isSensitive) throw new ApiError(meta.errors.bannerIsSensitive);
 
 				updates.bannerId = banner.id;
 				updates.bannerUrl = this.driveFileEntityService.getPublicUrl(banner);
@@ -456,15 +557,16 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			}
 
 			if (ps.avatarDecorations) {
-				policies ??= await this.roleService.getUserPolicies(user.id);
+				const decorationPolicies = policies ??= await this.roleService.getUserPolicies(user.id);
 				const decorations = await this.avatarDecorationService.getAll(true);
 				const myRoles = await this.roleService.getUserRoles(user.id);
 				const allRoles = await this.roleService.getRoles();
 				const decorationIds = decorations
 					.filter(d => d.roleIdsThatCanBeUsedThisDecoration.filter(roleId => allRoles.some(r => r.id === roleId)).length === 0 || myRoles.some(r => d.roleIdsThatCanBeUsedThisDecoration.includes(r.id)))
+					.filter(d => decorationPolicies.canUseRemoteIconDecorations || !isImportedAvatarDecoration(d))
 					.map(d => d.id);
 
-				if (ps.avatarDecorations.length > policies.avatarDecorationLimit) throw new ApiError(meta.errors.restrictedByRole);
+				if (ps.avatarDecorations.length > decorationPolicies.avatarDecorationLimit) throw new ApiError(meta.errors.restrictedByRole);
 
 				updates.avatarDecorations = ps.avatarDecorations.filter(d => decorationIds.includes(d.id)).map(d => ({
 					id: d.id,
@@ -472,6 +574,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 					flipH: d.flipH ?? false,
 					offsetX: d.offsetX ?? 0,
 					offsetY: d.offsetY ?? 0,
+					showBehind: d.showBehind ?? false,
 				}));
 			}
 
@@ -527,7 +630,6 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 
 			//#region emojis/tags
 
-			let emojis = [] as string[];
 			let tags = [] as string[];
 
 			const newName = updates.name === undefined ? user.name : updates.name;
@@ -543,32 +645,15 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				if (hasProhibitedWords) {
 					throw new ApiError(meta.errors.nameContainsProhibitedWords);
 				}
-
-				const tokens = mfm.parseSimple(newName);
-				emojis = emojis.concat(extractCustomEmojisFromMfm(tokens));
 			}
 
 			if (newDescription != null) {
 				const tokens = mfm.parse(newDescription);
-				emojis = emojis.concat(extractCustomEmojisFromMfm(tokens));
-				tags = extractHashtags(tokens).map(tag => normalizeForSearch(tag)).splice(0, 32);
+				tags = extractHashtags(tokens).map(tag => normalizeTag(tag)).splice(0, 32);
 			}
 
-			for (const field of newFields) {
-				const nameTokens = mfm.parseSimple(field.name);
-				const valueTokens = mfm.parseSimple(field.value);
-				emojis = emojis.concat([
-					...extractCustomEmojisFromMfm(nameTokens),
-					...extractCustomEmojisFromMfm(valueTokens),
-				]);
-			}
-
-			if (newFollowedMessage != null) {
-				const tokens = mfm.parse(newFollowedMessage);
-				emojis = emojis.concat(extractCustomEmojisFromMfm(tokens));
-			}
-
-			updates.emojis = emojis;
+			// admin/update-user-name と同じ規則で集め、upstream と同じ上限で切り詰める
+			updates.emojis = [...new Set(collectProfileEmojis({ name: newName, description: newDescription, fields: newFields, followedMessage: newFollowedMessage }))].slice(0, MAX_USER_EMOJIS);
 			updates.tags = tags;
 
 			// ハッシュタグ更新
@@ -597,9 +682,9 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			// Publish meUpdated event
 			this.globalEventService.publishMainStream(user.id, 'meUpdated', iObj);
 
-			// 鍵垢を解除したとき、溜まっていたフォローリクエストがあるならすべて拒否
+			// 鍵垢を解除したとき、期間による承認条件も考慮してフォローリクエストを承認
 			if (user.isLocked && ps.isLocked === false) {
-				this.userFollowingService.rejectAllFollowRequests(user);
+				await this.userFollowingService.acceptAllFollowRequests(user);
 			}
 
 			// フォロワーにUpdateを配信
@@ -615,12 +700,12 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 	}
 
 	private async verifyLink(url: string, user: MiLocalUser) {
-		if (!safeForSql(url)) return;
+		if (!URL.canParse(url)) return;
 
 		try {
 			const html = await this.httpRequestService.getHtml(url);
 
-			const doc = htmlParser.parse(html);
+			const doc = parseUntrustedHtml(html);
 
 			const myLink = `${this.config.url}/@${user.username}`;
 
@@ -634,8 +719,9 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				await this.userProfilesRepository.createQueryBuilder('profile').update()
 					.where('userId = :userId', { userId: user.id })
 					.set({
-						verifiedLinks: () => `array_append("verifiedLinks", '${url}')`, // ここでSQLインジェクションされそうなのでとりあえず safeForSql で弾いている
+						verifiedLinks: () => 'array_append("verifiedLinks", :url)',
 					})
+					.setParameter('url', url)
 					.execute();
 			}
 		} catch (_) {

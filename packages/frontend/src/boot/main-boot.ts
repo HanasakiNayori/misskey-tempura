@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { createApp, defineAsyncComponent, markRaw } from 'vue';
+import { createApp, defineAsyncComponent, markRaw, watch } from 'vue';
 import { ui } from '@@/js/config.js';
 import * as Misskey from 'misskey-js';
 import { compareVersions } from 'compare-versions';
@@ -11,11 +11,11 @@ import { common } from './common.js';
 import type { Component } from 'vue';
 import type { Keymap } from '@/utility/hotkey.js';
 import { i18n } from '@/i18n.js';
-import { alert, confirm, popup, post, toast } from '@/os.js';
+import { alert, confirm, popup, popups, post, toast } from '@/os.js';
 import { useStream } from '@/stream.js';
 import * as sound from '@/utility/sound.js';
 import { $i, iAmModerator } from '@/i.js';
-import { instance } from '@/instance.js';
+import { fetchInstance, instance } from '@/instance.js';
 import { store } from '@/store.js';
 import { reactionPicker } from '@/utility/reaction-picker.js';
 import { miLocalStorage } from '@/local-storage.js';
@@ -25,11 +25,15 @@ import { emojiPicker } from '@/utility/emoji-picker.js';
 import { mainRouter } from '@/router.js';
 import { makeHotkey } from '@/utility/hotkey.js';
 import { addCustomEmoji, removeCustomEmojis, updateCustomEmojis } from '@/custom-emojis.js';
-import { initEarthquakeWarning } from '@/utility/tempura-script/earthquake-warning.js';
 import { prefer } from '@/preferences.js';
-import { updateCurrentAccountPartial } from '@/accounts.js';
+import { updateCurrentAccount } from '@/accounts.js';
 import { unisonReload } from '@/utility/unison-reload.js';
 import { isBirthday } from '@/utility/is-birthday.js';
+import {
+	getDifferingServerRecommendedPreferences,
+	getServerRecommendedPreferences,
+	getServerRecommendedPreferencesHash,
+} from '@/utility/server-recommended-preferences.js';
 
 export async function mainBoot() {
 	const { isClientUpdated, updatedComponent, lastVersion } = await common(async () => {
@@ -101,9 +105,90 @@ export async function mainBoot() {
 	}
 
 	if ($i) {
+		const isRunningAsPwa = window.matchMedia('(display-mode: standalone)').matches ||
+			(window.navigator as Navigator & { standalone?: boolean }).standalone === true;
+
+		const suggestPwaInstall = () => {
+			if (!store.s.showPwaInstallSuggestion || !window.isSecureContext || isRunningAsPwa) return;
+
+			const show = () => {
+				if (!store.s.showPwaInstallSuggestion) return;
+				store.set('showPwaInstallSuggestion', false);
+				const { dispose } = popup(defineAsyncComponent(() => import('@/components/MkPwaInstallSuggestion.vue')), {}, {
+					closed: () => dispose(),
+				});
+			};
+
+			if (popups.value.length === 0) {
+				show();
+				return;
+			}
+
+			const stop = watch(popups, () => {
+				if (popups.value.length > 0) return;
+				stop();
+				show();
+			});
+		};
+
 		store.loaded.then(async () => {
-			if (store.s.accountSetupWizard !== -1) {
+			const needsAccountSetup = store.s.accountSetupWizard !== -1;
+			if (needsAccountSetup) {
 				const { dispose } = popup(defineAsyncComponent(() => import('@/components/MkUserSetupDialog.vue')), {}, {
+					closed: () => dispose(),
+				});
+			}
+
+			suggestPwaInstall();
+
+			if (needsAccountSetup) return;
+
+			try {
+				await fetchInstance();
+			} catch {
+				return;
+			}
+
+			const tempuraUpdate = instance.tempuraUpdate;
+			if (tempuraUpdate?.status === 'outdated') {
+				const shownFor = tempuraUpdate.latestVersion ?? 'outdated';
+				if (miLocalStorage.getItem('tempuraUpdateToastShownFor') !== shownFor) {
+					const showUpdateToast = () => {
+						if (miLocalStorage.getItem('tempuraUpdateToastShownFor') === shownFor) return;
+						toast(i18n.ts._misskeyTempura.updateOutdatedToast, {
+							duration: 8000,
+							type: 'warning',
+						});
+						try {
+							miLocalStorage.setItem('tempuraUpdateToastShownFor', shownFor);
+						} catch {
+							// 保存できなくても起動時の案内処理を中断しない
+						}
+					};
+
+					if (window.document.visibilityState === 'visible') {
+						showUpdateToast();
+					} else {
+						const onVisibilityChange = () => {
+							if (window.document.visibilityState !== 'visible') return;
+							window.document.removeEventListener('visibilitychange', onVisibilityChange);
+							showUpdateToast();
+						};
+						window.document.addEventListener('visibilitychange', onVisibilityChange);
+					}
+				}
+			}
+
+			const recommendedEntries = getServerRecommendedPreferences();
+			const differingEntries = getDifferingServerRecommendedPreferences(recommendedEntries);
+			const recommendedHash = getServerRecommendedPreferencesHash();
+			if (
+				differingEntries.length > 0 &&
+				prefer.s.serverRecommendedPreferencesDismissedHash !== recommendedHash
+			) {
+				const { dispose } = popup(defineAsyncComponent(() => import('@/components/MkServerRecommendedPreferencesDialog.vue')), {
+					hash: recommendedHash,
+				}, {
 					closed: () => dispose(),
 				});
 			}
@@ -334,11 +419,11 @@ export async function mainBoot() {
 
 			// 自分の情報が更新されたとき
 			main.on('meUpdated', i => {
-				updateCurrentAccountPartial(i);
+				updateCurrentAccount(i);
 			});
 
 			main.on('readAllNotifications', () => {
-				updateCurrentAccountPartial({
+				updateCurrentAccount({
 					hasUnreadNotification: false,
 					unreadNotificationsCount: 0,
 				});
@@ -346,19 +431,19 @@ export async function mainBoot() {
 
 			main.on('unreadNotification', () => {
 				const unreadNotificationsCount = ($i?.unreadNotificationsCount ?? 0) + 1;
-				updateCurrentAccountPartial({
+				updateCurrentAccount({
 					hasUnreadNotification: true,
 					unreadNotificationsCount,
 				});
 			});
 
 			main.on('newChatMessage', () => {
-				updateCurrentAccountPartial({ hasUnreadChatMessages: true });
+				updateCurrentAccount({ hasUnreadChatMessages: true });
 				sound.playMisskeySfx('chatMessage');
 			});
 
 			main.on('readAllAnnouncements', () => {
-				updateCurrentAccountPartial({ hasUnreadAnnouncement: false });
+				updateCurrentAccount({ hasUnreadAnnouncement: false });
 			});
 
 			// 個人宛てお知らせが発行されたとき
@@ -377,6 +462,7 @@ export async function mainBoot() {
 	// shortcut
 	let safemodeRequestCount = 0;
 	let safemodeRequestTimer: number | null = null;
+	let isDarkModeConfirmShowing = false;
 	const keymap = {
 		'p|n': () => {
 			if ($i == null) return;
@@ -385,9 +471,13 @@ export async function mainBoot() {
 		'd': async () => {
 			const value = !store.s.darkMode;
 			if (prefer.s.syncDeviceDarkMode) {
+				if (isDarkModeConfirmShowing) return;
+				isDarkModeConfirmShowing = true;
 				const { canceled } = await confirm({
 					type: 'question',
 					text: i18n.tsx.switchDarkModeManuallyWhenSyncEnabledConfirm({ x: i18n.ts.syncDeviceDarkMode }),
+				}).finally(() => {
+					isDarkModeConfirmShowing = false;
 				});
 				if (canceled) return;
 
@@ -432,5 +522,22 @@ export async function mainBoot() {
 	}
 
 	initializeSw();
-	initEarthquakeWarning();
+
+	if ($i) {
+		const meId = $i.id;
+		void import('@/utility/tempura-script/tl-digest/activity.js')
+			.then(({ initTlDigestActivity }) => initTlDigestActivity(meId))
+			.catch((error: unknown) => {
+				console.error('Failed to load the TL digest activity tracker', error);
+			});
+	}
+
+	// 地震情報警告は機能が有効な場合のみ必要なので、遅延ロードして初期バンドルのサイズを削減する
+	if (prefer.s.enableEarthquakeWarning) {
+		void import('@/utility/tempura-script/earthquake-warning.js')
+			.then(({ initEarthquakeWarning }) => initEarthquakeWarning())
+			.catch((error: unknown) => {
+				console.error('Failed to load the earthquake warning module', error);
+			});
+	}
 }

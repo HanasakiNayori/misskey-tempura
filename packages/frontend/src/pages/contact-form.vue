@@ -121,19 +121,22 @@ SPDX-License-Identifier: AGPL-3.0-only
 				</FormSection>
 
 				<FormSection v-if="instance.enableHcaptcha">
-					<MkCaptcha v-model="captchaToken" provider="hcaptcha" :sitekey="instance.hcaptchaSiteKey"/>
+					<MkCaptcha ref="captcha" v-model="captchaToken" provider="hcaptcha" :sitekey="instance.hcaptchaSiteKey"/>
 				</FormSection>
 				<FormSection v-else-if="instance.enableRecaptcha">
-					<MkCaptcha v-model="captchaToken" provider="recaptcha" :sitekey="instance.recaptchaSiteKey"/>
+					<MkCaptcha ref="captcha" v-model="captchaToken" provider="recaptcha" :sitekey="instance.recaptchaSiteKey"/>
 				</FormSection>
 				<FormSection v-else-if="instance.enableTurnstile">
-					<MkCaptcha v-model="captchaToken" provider="turnstile" :sitekey="instance.turnstileSiteKey"/>
+					<MkCaptcha ref="captcha" v-model="captchaToken" provider="turnstile" :sitekey="instance.turnstileSiteKey"/>
 				</FormSection>
 				<FormSection v-else-if="instance.enableMcaptcha">
-					<MkCaptcha v-model="captchaToken" provider="mcaptcha" :sitekey="instance.mcaptchaSiteKey" :instanceUrl="instance.mcaptchaInstanceUrl"/>
+					<MkCaptcha ref="captcha" v-model="captchaToken" provider="mcaptcha" :sitekey="instance.mcaptchaSiteKey" :instanceUrl="instance.mcaptchaInstanceUrl"/>
+				</FormSection>
+				<FormSection v-else-if="instance.enableCap">
+					<MkCaptcha ref="captcha" v-model="captchaToken" provider="cap" :sitekey="instance.capSiteKey" :instanceUrl="instance.capInstanceUrl"/>
 				</FormSection>
 				<FormSection v-else-if="instance.enableTestcaptcha">
-					<MkCaptcha v-model="captchaToken" provider="testcaptcha" :sitekey="null"/>
+					<MkCaptcha ref="captcha" v-model="captchaToken" provider="testcaptcha" :sitekey="null"/>
 				</FormSection>
 
 				<div class="_buttons">
@@ -220,12 +223,13 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
 import MkButton from '@/components/MkButton.vue';
 import MkInput from '@/components/MkInput.vue';
 import MkTextarea from '@/components/MkTextarea.vue';
 import MkSelect from '@/components/MkSelect.vue';
 import MkRadios from '@/components/MkRadios.vue';
+import type { Captcha } from '@/components/MkCaptcha.vue';
 import MkCaptcha from '@/components/MkCaptcha.vue';
 import FormSection from '@/components/form/section.vue';
 import * as os from '@/os.js';
@@ -251,6 +255,7 @@ const misskeyUsername = ref('');
 // Email validation state
 const emailState = ref<null | 'wait' | 'ok' | 'unavailable:format' | 'unavailable:disposable' | 'unavailable:banned' | 'unavailable:mx' | 'unavailable:smtp' | 'unavailable' | 'error'>(null);
 let emailAbortController: AbortController | null = null;
+let emailValidationDebounceTimer: number | null = null;
 
 // Misskey username validation state
 const misskeyUsernameError = ref<string | null>(null);
@@ -263,6 +268,7 @@ const submittedAt = ref('');
 
 // CAPTCHA state
 const captchaToken = ref<string | null>(null);
+const captcha = ref<Captcha | undefined>();
 
 // Initialize categories and set default
 onMounted(async () => {
@@ -319,8 +325,19 @@ function onChangeMisskeyUsername(): void {
 	misskeyUsernameError.value = null;
 }
 
+function cancelEmailValidation(): void {
+	if (emailValidationDebounceTimer != null) {
+		window.clearTimeout(emailValidationDebounceTimer);
+		emailValidationDebounceTimer = null;
+	}
+	emailAbortController?.abort();
+	emailAbortController = null;
+}
+
 // Email validation function (based on Signup implementation)
 function onChangeEmail(): void {
+	cancelEmailValidation();
+
 	if (email.value === '') {
 		emailState.value = null;
 		return;
@@ -335,34 +352,39 @@ function onChangeEmail(): void {
 
 	// Active Email Validationが有効な場合のみAPI呼び出し
 	// （サーバー設定に応じて詳細検証をスキップ）
-	const enableActiveEmailValidation = (instance as any).enableActiveEmailValidation ?? false;
+	const enableActiveEmailValidation = instance.enableActiveEmailValidation ?? false;
 	if (!enableActiveEmailValidation) {
 		emailState.value = 'ok';
 		return;
 	}
 
-	if (emailAbortController != null) {
-		emailAbortController.abort();
-	}
 	emailState.value = 'wait';
-	emailAbortController = new AbortController();
+	emailValidationDebounceTimer = window.setTimeout(() => {
+		emailValidationDebounceTimer = null;
+		const abortController = new AbortController();
+		emailAbortController = abortController;
 
-	misskeyApi('email-address/available', {
-		emailAddress: email.value,
-	}, undefined, emailAbortController.signal).then(result => {
-		emailState.value = result.available ? 'ok' :
-			result.reason === 'format' ? 'unavailable:format' :
-			result.reason === 'disposable' ? 'unavailable:disposable' :
-			result.reason === 'banned' ? 'unavailable:banned' :
-			result.reason === 'mx' ? 'unavailable:mx' :
-			result.reason === 'smtp' ? 'unavailable:smtp' :
-			'unavailable';
-	}).catch((err) => {
-		if (err.name !== 'AbortError') {
-			emailState.value = 'error';
-		}
-	});
+		misskeyApi('email-address/available', {
+			emailAddress: email.value,
+		}, undefined, abortController.signal).then(result => {
+			if (abortController.signal.aborted) return;
+			emailState.value = result.available || result.reason === 'used' ? 'ok' :
+				result.reason === 'format' ? 'unavailable:format' :
+				result.reason === 'disposable' ? 'unavailable:disposable' :
+				result.reason === 'banned' ? 'unavailable:banned' :
+				result.reason === 'mx' ? 'unavailable:mx' :
+				result.reason === 'smtp' ? 'unavailable:smtp' :
+				'unavailable';
+		}).catch((err) => {
+			if (abortController.signal.aborted) return;
+			if (err.name !== 'AbortError') {
+				emailState.value = 'error';
+			}
+		});
+	}, 500);
 }
+
+onBeforeUnmount(cancelEmailValidation);
 
 // Validation
 const canSubmit = computed(() => {
@@ -380,7 +402,7 @@ const canSubmit = computed(() => {
 
 	// CAPTCHA必須の場合
 	const captchaRequired = instance.enableHcaptcha || instance.enableRecaptcha ||
-	                       instance.enableTurnstile || instance.enableMcaptcha || instance.enableTestcaptcha;
+	                       instance.enableTurnstile || instance.enableMcaptcha || instance.enableCap || instance.enableTestcaptcha;
 	if (captchaRequired && !captchaToken.value) return false;
 
 	return true;
@@ -418,6 +440,8 @@ async function submit() {
 			payload['cf-turnstile-response'] = captchaToken.value;
 		} else if (instance.enableMcaptcha && captchaToken.value) {
 			payload['m-captcha-response'] = captchaToken.value;
+		} else if (instance.enableCap && captchaToken.value) {
+			payload['cap-response'] = captchaToken.value;
 		} else if (instance.enableTestcaptcha && captchaToken.value) {
 			payload['testcaptcha-response'] = captchaToken.value;
 		}
@@ -438,6 +462,8 @@ async function submit() {
 
 		isSubmitted.value = true;
 	} catch (error: any) {
+		captchaToken.value = null;
+		captcha.value?.reset?.();
 		console.error('Contact form submission failed:', error);
 		os.alert({
 			type: 'error',

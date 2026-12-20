@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { toUnicode as decodePunycode } from 'punycode.js';
+
 /* objを検査して
  * 1. 配列に何も入っていない時はクエリを付けない
  * 2. プロパティがundefinedの時はクエリを付けない
@@ -35,6 +37,22 @@ export function tryParseUrl(url: string | URL, base?: string | URL): URL | null 
 	}
 }
 
+/**
+ * http(s) スキームの絶対URLのみを返す。それ以外（javascript:, data: など）は null を返す。
+ * 外部サービスから取得したURLをそのまま href にバインドする前の検証に使う。
+ */
+export function safeHttpUrl(url: string | null | undefined): string | null {
+	if (url == null) return null;
+
+	const parsed = tryParseUrl(url);
+	if (parsed == null) return null;
+	if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+	// userinfo 付きの URL は外部リンクとして紛らわしいので許可しない
+	if (parsed.username !== '' || parsed.password !== '') return null;
+
+	return parsed.href;
+}
+
 export function maybeMakeRelative(urlStr: string, baseStr: string): string {
 	try {
 		const baseObj = new URL(baseStr);
@@ -44,10 +62,38 @@ export function maybeMakeRelative(urlStr: string, baseStr: string): string {
 		 * relative URL will always have the whole path from the urlStr
 		*/
 		if (urlObj.origin === baseObj.origin) {
-			return urlObj.pathname + urlObj.search + urlObj.hash;
+			const relative = urlObj.pathname + urlObj.search + urlObj.hash;
+			// `//host` はブラウザでは外部ホストへの protocol-relative URL と解釈されるため内部リンクにしない
+			if (!relative.startsWith('//')) return relative;
 		}
 		return urlStr;
 	} catch {
 		return '';
 	}
+}
+
+export function safeURIDecode(str: string): string {
+	try {
+		return decodeURIComponent(str);
+	} catch {
+		return str;
+	}
+}
+
+/**
+ * URLを表示用に分解する。ホスト名はPunycodeを、パス以降はパーセントエンコーディングをデコードする
+ * @throws http(s) 以外のURLの場合
+ */
+export function parseUrlForDisplay(urlStr: string) {
+	const url = new URL(urlStr);
+	if (!['http:', 'https:'].includes(url.protocol)) throw new Error('invalid url');
+
+	return {
+		schema: url.protocol,
+		hostname: decodePunycode(url.hostname),
+		port: url.port,
+		pathname: safeURIDecode(url.pathname),
+		query: safeURIDecode(url.search),
+		hash: safeURIDecode(url.hash),
+	};
 }

@@ -9,6 +9,7 @@ import type { UserProfilesRepository, PasswordResetRequestsRepository } from '@/
 import { Endpoint } from '@/server/api/endpoint-base.js';
 import { DI } from '@/di-symbols.js';
 import { IdService } from '@/core/IdService.js';
+import { UserService } from '@/core/UserService.js';
 
 export const meta = {
 	tags: ['reset password'],
@@ -41,6 +42,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 		private userProfilesRepository: UserProfilesRepository,
 
 		private idService: IdService,
+		private userService: UserService,
 	) {
 		super(meta, paramDef, async (ps, me) => {
 			const req = await this.passwordResetRequestsRepository.findOneByOrFail({
@@ -53,14 +55,15 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			}
 
 			// Generate hash of password
-			const salt = await bcrypt.genSalt(8);
+			const salt = await bcrypt.genSalt(10);
 			const hash = await bcrypt.hash(ps.password, salt);
 
 			await this.userProfilesRepository.update(req.userId, {
 				password: hash,
 			});
 
-			this.passwordResetRequestsRepository.delete(req.id);
+			await this.userService.revokeCredentialTokens(req.userId);
+			await this.passwordResetRequestsRepository.delete(req.id);
 		});
 	}
 }

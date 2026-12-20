@@ -8,7 +8,6 @@ import * as mfm from 'mfm-js';
 import { In, DataSource, IsNull, LessThan, Any } from 'typeorm';
 import * as Redis from 'ioredis';
 import { Inject, Injectable, OnApplicationShutdown } from '@nestjs/common';
-import { Data } from 'ws';
 import { extractMentions } from '@/misc/extract-mentions.js';
 import { extractCustomEmojisFromMfm } from '@/misc/extract-custom-emojis-from-mfm.js';
 import { extractHashtags } from '@/misc/extract-hashtags.js';
@@ -24,7 +23,9 @@ import type { IPoll } from '@/models/Poll.js';
 import { MiPoll } from '@/models/Poll.js';
 import { isDuplicateKeyValueError } from '@/misc/is-duplicate-key-value-error.js';
 import type { MiChannel } from '@/models/Channel.js';
-import { normalizeForSearch } from '@/misc/normalize-for-search.js';
+import { normalizeTag } from '@/misc/normalize-tag.js';
+import { normalizeDeliveryTargets } from '@/misc/delivery-targets.js';
+import type { DeliveryTargets } from '@/misc/delivery-targets.js';
 import { RelayService } from '@/core/RelayService.js';
 import { FederatedInstanceService } from '@/core/FederatedInstanceService.js';
 import { DI } from '@/di-symbols.js';
@@ -46,7 +47,7 @@ import { ApDeliverManagerService } from '@/core/activitypub/ApDeliverManagerServ
 import { RemoteUserResolveService } from '@/core/RemoteUserResolveService.js';
 import { bindThis } from '@/decorators.js';
 import { DB_MAX_NOTE_TEXT_LENGTH } from '@/const.js';
-import { RoleService } from '@/core/RoleService.js';
+import { RoleService, type RolePolicies } from '@/core/RoleService.js';
 import { SearchService } from '@/core/SearchService.js';
 import { FeaturedService } from '@/core/FeaturedService.js';
 import { FanoutTimelineService } from '@/core/FanoutTimelineService.js';
@@ -61,6 +62,9 @@ import { OpenLlmModerationService } from '@/core/OpenLlmModerationService.js';
 import type Logger from '@/logger.js';
 import { CacheService } from '@/core/CacheService.js';
 import { isQuote, isRenote } from '@/misc/is-renote.js';
+import { extractUrlsForKeyWordCheck } from '@/misc/extract-urls-for-keyword-check.js';
+import { resolveNoteVisibilityForCreate, isVisibilityPolicyTarget, type RenoteTargetVisibility } from '@/core/note-visibility-policy.js';
+import { toCanonicalNoteVisibility, type NoteVisibility } from '@/misc/note-visibility.js';
 
 type NotificationType = 'reply' | 'renote' | 'quote' | 'mention';
 
@@ -215,7 +219,7 @@ type Option = {
 	localOnly?: boolean | null;
 	reactionAcceptance?: MiNote['reactionAcceptance'];
 	cw?: string | null;
-	visibility?: string;
+	visibility?: NoteVisibility;
 	visibleUsers?: MinimumUser[] | null;
 	channel?: MiChannel | null;
 	apMentions?: MinimumUser[] | null;
@@ -227,7 +231,7 @@ type Option = {
 	app?: MiApp | null;
 	deleteAt?: Date | null;
 	isScheduledForPrivate?: boolean;
-	deliveryTargets?: { mode: 'include' | 'exclude'; hosts: string[] } | null;
+	deliveryTargets?: DeliveryTargets | null;
 };
 
 @Injectable()
@@ -332,7 +336,7 @@ export class NoteCreateService implements OnApplicationShutdown {
 		fileIds: MiDriveFile['id'][];
 		text: string | null;
 		cw: string | null;
-		visibility: string;
+		visibility: NoteVisibility;
 		visibleUserIds: MiUser['id'][];
 		channelId: MiChannel['id'] | null;
 		localOnly: boolean;
@@ -343,7 +347,7 @@ export class NoteCreateService implements OnApplicationShutdown {
 		apEmojis?: string[] | null;
 		deleteAt?: Date | null;
 		isScheduledForPrivate?: boolean;
-		deliveryTargets?: { mode: 'include' | 'exclude'; hosts: string[] } | null;
+		deliveryTargets?: DeliveryTargets | null;
 	}): Promise<MiNote> {
 		const visibleUsers = data.visibleUserIds.length > 0 ? await this.usersRepository.findBy({
 			id: In(data.visibleUserIds),
@@ -497,6 +501,24 @@ export class NoteCreateService implements OnApplicationShutdown {
 		isBot: MiUser['isBot'];
 		isCat: MiUser['isCat'];
 	}, data: Option, silent = false): Promise<MiNote> {
+		const userPolicies: RolePolicies = await this.roleService.getUserPolicies(user.id);
+		let administrator: boolean | null = null;
+		const isAdministrator = async () => administrator ??= await this.roleService.isAdministrator(user);
+
+		// ノート作成自体の制限はローカルユーザーにだけ適用する。
+		// リモートユーザーの inbound Create もこの service を通るため、host を見て除外する。
+		if (user.host == null && !userPolicies.canCreateNote && !(await isAdministrator())) {
+			throw new IdentifiableError('9a979520-c9df-4660-a82d-0945bd82e542', 'You are not allowed to create notes.');
+		}
+
+		// isScheduledForPrivate は make-private 系エンドポイントと同じく canUseMakePrivate で制限する
+		// (requiredRolePolicy と同様に root / Admin は許可する)
+		if (data.isScheduledForPrivate) {
+			if (!userPolicies.canUseMakePrivate && !(await isAdministrator())) {
+				throw new IdentifiableError('7b1e4c9a-3f6d-4a2b-8c5e-9d0f1a2b3c4d', 'You are not allowed to make notes private.');
+			}
+		}
+
 		// チャンネル外にリプライしたら対象のスコープに合わせる
 		// (クライアントサイドでやっても良い処理だと思うけどとりあえずサーバーサイドで)
 		if (data.reply && data.channel && data.reply.channelId !== data.channel.id) {
@@ -516,31 +538,17 @@ export class NoteCreateService implements OnApplicationShutdown {
 		if (data.createdAt == null) data.createdAt = new Date();
 		if (data.visibility == null) data.visibility = 'public';
 		if (data.localOnly == null) data.localOnly = false;
+		if (data.deliveryTargets != null) data.deliveryTargets = normalizeDeliveryTargets(data.deliveryTargets);
 		if (data.channel != null) data.visibility = 'public';
 		if (data.channel != null) data.visibleUsers = [];
 		if (data.channel != null) data.localOnly = true;
 
-		if (['public', 'public_non_ltl', 'home'].includes(data.visibility) && data.channel == null) {
-			const sensitiveWords = this.meta.sensitiveWords;
-			if (this.utilityService.isKeyWordIncluded(data.cw ?? data.text ?? '', sensitiveWords)) {
-				data.visibility = 'home';
-			} else {
-				const policies = await this.roleService.getUserPolicies(user.id);
-				if (data.visibility === 'public' && policies.canPublicNote === false) {
-					data.visibility = policies.canHomeNote ? 'home' : 'followers';
-				}
-
-				if (data.visibility === 'home' && policies.canHomeNote === false) {
-					data.visibility = 'followers';
-				}
-			}
-		}
-
-		if (['public_non_ltl'].includes(data.visibility) && data.channel == null) {
-			if ((await this.roleService.getUserPolicies(user.id)).canPublicNonLtlNote === false) {
-				data.visibility = 'home';
-			}
-		}
+		const sensitiveWords = this.meta.sensitiveWords;
+		const sensitiveWordsTarget = data.cw ?? data.text ?? '';
+		const containsSensitiveWords = isVisibilityPolicyTarget(data.visibility, data.channel != null)
+			&& sensitiveWords.length > 0
+			&& this.utilityService.isKeyWordIncluded([sensitiveWordsTarget, ...extractUrlsForKeyWordCheck(sensitiveWordsTarget)].join('\n'), sensitiveWords);
+		const policies = userPolicies;
 
 		const hasProhibitedWords = this.checkProhibitedWordsContain({
 			cw: data.cw,
@@ -552,41 +560,23 @@ export class NoteCreateService implements OnApplicationShutdown {
 			throw new IdentifiableError('689ee33f-f97c-479a-ac49-1b9f8140af99', 'Note contains prohibited words');
 		}
 
-		const inSilencedInstance = this.utilityService.isSilencedHost(this.meta.silencedHosts, user.host);
+		const isSilencedRemoteUser = this.utilityService.isSilencedHost(this.meta.silencedHosts, user.host) && user.host !== null;
 
-		if (data.visibility === 'public' && inSilencedInstance && user.host !== null) {
-			data.visibility = 'home';
-		}
-
+		let renoteVisibility: RenoteTargetVisibility | null = null;
 		if (data.renote) {
-			switch (data.renote.visibility) {
-				case 'public':
-					// public noteは無条件にrenote可能
-					break;
-				case 'public_non_ltl':
-					// publicと同じ
-					break;
-				case 'home':
-					// home noteはhome以下にrenote可能
-					if (data.visibility === 'public' || data.visibility === 'public_non_ltl') {
-						data.visibility = 'home';
-					}
-					break;
-				case 'followers':
-					// 他人のfollowers noteはreject
-					if (data.renote.userId !== user.id) {
-						throw new Error('Renote target is not public or home');
-					}
+			const visibility = data.renote.visibility;
 
-					// followers noteはfollowers以下にrenote可能
-					if (data.visibility === 'public' || data.visibility === 'home') {
-						data.visibility = 'followers';
-					}
-					break;
-				case 'specified':
-					// specified / direct noteはreject
-					throw new Error('Renote target is not public or home');
+			// 他人のfollowers noteはreject
+			if (visibility === 'followers' && data.renote.userId !== user.id) {
+				throw new Error('Renote target is not public or home');
 			}
+
+			// specified / direct noteはreject
+			if (visibility === 'specified') {
+				throw new Error('Renote target is not public or home');
+			}
+
+			renoteVisibility = visibility;
 
 			// ローカルのみをRenoteしたらローカルのみにする
 			if (data.renote.localOnly && data.channel == null) {
@@ -607,36 +597,21 @@ export class NoteCreateService implements OnApplicationShutdown {
 		}
 
 		if (data.reply) {
-			switch (data.reply.visibility) {
-				case 'public':
-				case 'public_non_ltl':
-					// public noteは無条件にreply可能
-					break;
-				case 'home':
-					// home noteはhome以下にreply可能
-					if (data.visibility === 'public' || data.visibility === 'public_non_ltl') {
-						data.visibility = 'home';
-					}
-					break;
-				case 'followers':
-					// followers noteはfollowers以下にreply可能
-					if (data.visibility === 'public' || data.visibility === 'public_non_ltl' || data.visibility === 'home') {
-						data.visibility = 'followers';
-					}
-					break;
-				case 'specified':
-					// specified / direct noteはspecifiedのみreply可能
-					if (data.visibility !== 'specified') {
-						data.visibility = 'specified';
-					}
-					break;
-			}
-
 			// ローカルのみにリプライしたらローカルのみにする
 			if (data.reply.localOnly && data.channel == null) {
 				data.localOnly = true;
 			}
 		}
+
+		data.visibility = resolveNoteVisibilityForCreate({
+			visibility: data.visibility,
+			policies,
+			hasChannel: data.channel != null,
+			containsSensitiveWords,
+			isSilencedRemoteUser,
+			replyVisibility: data.reply?.visibility ?? null,
+			renoteVisibility,
+		});
 
 		if (data.text) {
 			if (data.text.length > DB_MAX_NOTE_TEXT_LENGTH) {
@@ -679,8 +654,11 @@ export class NoteCreateService implements OnApplicationShutdown {
 			|| data.reply?.userHost === null || (this.isRenote(data) && this.isQuote(data) && data.renote.userHost === null) || false;
 
 		if (this.meta.blockMentionsFromUnfamiliarRemoteUsers && user.host !== null && willCauseNotification) {
-			const userEntity = await this.usersRepository.findOneBy({ id: user.id });
-			if ((userEntity?.followersCount ?? 0) === 0) {
+			// followersCount はリモートを含む総数なので、説明文どおり「ローカルフォロワー」の有無で判定する
+			const hasLocalFollower = await this.followingsRepository.exists({
+				where: { followeeId: user.id, followerHost: IsNull() },
+			});
+			if (!hasLocalFollower) {
 				this.logger.error('Request rejected because user has no local followers', { user: user.id, note: data });
 				throw new IdentifiableError('e11b3a16-f543-4885-8eb1-66cad131dbfd', 'Notes including mentions, replies, or renotes from remote users are not allowed until user has at least one local follower.');
 			}
@@ -707,7 +685,7 @@ export class NoteCreateService implements OnApplicationShutdown {
 		}
 
 		const effectiveMentionCount = Math.max(mentionedUsers.length, data.apMentionRawCount ?? 0);
-		if (effectiveMentionCount > 0 && effectiveMentionCount > (await this.roleService.getUserPolicies(user.id)).mentionLimit) {
+		if (effectiveMentionCount > 0 && effectiveMentionCount > policies.mentionLimit) {
 			throw new IdentifiableError('9f466dab-c856-48cd-9e65-ff90ff750580', 'Note contains too many mentions');
 		}
 
@@ -740,7 +718,7 @@ export class NoteCreateService implements OnApplicationShutdown {
 			deleteAt: data.deleteAt,
 			isScheduledForPrivate: data.isScheduledForPrivate,
 			cw: data.cw ?? null,
-			tags: tags.map(tag => normalizeForSearch(tag)),
+			tags: tags.map(tag => normalizeTag(tag)),
 			emojis,
 			userId: user.id,
 			localOnly: data.localOnly!,
@@ -796,7 +774,7 @@ export class NoteCreateService implements OnApplicationShutdown {
 						expiresAt: data.poll!.expiresAt,
 						multiple: data.poll!.multiple,
 						votes: new Array(data.poll!.choices.length).fill(0),
-						noteVisibility: insert.visibility === 'public_non_ltl' ? 'public' : insert.visibility,
+						noteVisibility: toCanonicalNoteVisibility(insert.visibility),
 						userId: user.id,
 						userHost: user.host,
 						channelId: insert.channelId,
@@ -867,7 +845,7 @@ export class NoteCreateService implements OnApplicationShutdown {
 
 		this.pushToTl(note, user);
 
-		this.antennaService.addNoteToAntennas({
+		const matchedAntennas = this.antennaService.addNoteToAntennas({
 			...note,
 			channel: data.channel ?? null,
 		}, user);
@@ -886,18 +864,37 @@ export class NoteCreateService implements OnApplicationShutdown {
 					const isPureRenote = this.isRenote(data) && !this.isQuote(data);
 					const isQuote = this.isRenote(data) && this.isQuote(data);
 
+					// フォロワーごとの直列 await は N+1 になるため、
+					// ミュート集合はループ前に一括取得しておく。
+					// キャッシュミス時に 1 投稿で大量の DB/Redis クエリが
+					// 一気に走らないよう、ある程度のバッチサイズに区切る
+					const MUTE_PREFETCH_BATCH_SIZE = 100;
+					const renoteMutingSets = new Map<string, Set<string>>();
+					const quoteMutingSets = new Map<string, Set<string>>();
+					if (isPureRenote || isQuote) {
+						for (let i = 0; i < followings.length; i += MUTE_PREFETCH_BATCH_SIZE) {
+							const batch = followings.slice(i, i + MUTE_PREFETCH_BATCH_SIZE);
+							await Promise.all(batch.map(async following => {
+								if (isPureRenote) {
+									renoteMutingSets.set(following.followerId, await this.cacheService.renoteMutingsCache.fetch(following.followerId));
+								}
+								if (isQuote) {
+									quoteMutingSets.set(following.followerId, await this.cacheService.quoteMutingsCache.fetch(following.followerId));
+								}
+							}));
+						}
+					}
+
 					for (const following of followings) {
 						// TODO: ワードミュート考慮
 						let isRenoteMuted = false;
 						if (isPureRenote) {
-							const userIdsWhoMeMutingRenotes = await this.cacheService.renoteMutingsCache.fetch(following.followerId);
-							isRenoteMuted = userIdsWhoMeMutingRenotes.has(user.id);
+							isRenoteMuted = renoteMutingSets.get(following.followerId)!.has(user.id);
 						}
 
 						let isQuoteMuted = false;
 						if (isQuote) {
-							const userIdsWhoMeMutingQuotes = await this.cacheService.quoteMutingsCache.fetch(following.followerId);
-							isQuoteMuted = userIdsWhoMeMutingQuotes.has(user.id);
+							isQuoteMuted = quoteMutingSets.get(following.followerId)!.has(user.id);
 						}
 
 						if (!isRenoteMuted && !isQuoteMuted) {
@@ -932,27 +929,38 @@ export class NoteCreateService implements OnApplicationShutdown {
 		}
 
 		if (data.deleteAt) {
-			const delay = data.deleteAt.getTime() - Date.now();
-			this.queueService.scheduledNoteDeleteQueue.add(note.id, {
-				noteId: note.id,
-				fileIds: data.files?.map(file => file.id),
-				isScheduledForPrivate: data.isScheduledForPrivate,
-			}, {
-				delay,
-				removeOnComplete: true,
+			this.queueService.scheduledNoteDelete(
+				note.id,
+				data.files?.map(file => file.id),
+				data.deleteAt.getTime(),
+				data.isScheduledForPrivate,
+			).catch(err => {
+				// Redis 障害等でジョブ投入に失敗した場合でも unhandled rejection にせずログに残す
+				this.logger.error(`Failed to enqueue scheduled note deletion for ${note.id}`, { error: err });
 			});
 		}
 		if (!silent) {
 			if (this.userEntityService.isLocalUser(user)) this.activeUsersChart.write(user);
 
 			// Pack the note
-			const noteObj = await this.noteEntityService.pack(note, null, { skipHide: true, withReactionAndUserPairCache: true });
+			const noteObj = await this.noteEntityService.pack(note, null, { skipHide: true, withReactionAndUserPairCache: true, preserveDeliveryTargetRestriction: true });
 
 			this.globalEventService.publishNotesStream(noteObj);
 
 			this.roleService.addNoteToRoleTimeline(noteObj);
 
-			this.webhookService.enqueueUserWebhook(user.id, 'note', { note: noteObj });
+			matchedAntennas.then(results => {
+				for (const { antenna, match } of results) {
+					this.globalEventService.publishAntennaStream(antenna.id, 'note', noteObj);
+					this.globalEventService.publishAntennaStream(antenna.id, 'noteMatched', { noteId: noteObj.id, ...match });
+				}
+			}).catch(err => {
+				this.logger.error('Failed to deliver note to antennas', { noteId: noteObj.id, err });
+			});
+
+			// noteObj は skipHide で pack されたストリーミング内部配送用なので、投稿者向けWebhookでは閲覧制限を適用してpackし直す
+			const packedForWebhook = await this.noteEntityService.pack(note, user, { detail: true });
+			this.webhookService.enqueueUserWebhook(user.id, 'note', { note: packedForWebhook });
 
 			const nm = new NotificationManager(this.mutingsRepository, this.notificationService, this.followingsRepository, user, note);
 
@@ -962,13 +970,52 @@ export class NoteCreateService implements OnApplicationShutdown {
 				const senderIsPrivileged = (await this.roleService.isAdministrator(user)) || (await this.roleService.isModerator(user));
 
 				// Consolidate all local users who need their profile/following status checked.
-				const localUserIdsToCheck = new Set<string>();
-				mentionedUsers.forEach(u => {
-					if (u.host === null) localUserIdsToCheck.add(u.id);
-				});
-				note.visibleUserIds?.forEach(id => {
-					if (id !== user.id) localUserIdsToCheck.add(id);
-				});
+				const mentionedLocalUserIds = new Set<MiUser['id']>();
+				const knownUsersById = new Map<MiUser['id'], Pick<MinimumUser, 'id' | 'host'>>();
+				for (const u of mentionedUsers) {
+					knownUsersById.set(u.id, u);
+					if (u.host === null) {
+						mentionedLocalUserIds.add(u.id);
+					}
+				}
+				for (const u of data.visibleUsers ?? []) {
+					knownUsersById.set(u.id, u);
+				}
+
+				// note.visibleUserIds は通常 data.visibleUsers から生成されるが、
+				// 未解決 ID が紛れた経路でもリモートユーザーを除外できるよう DB でローカル判定を補完する
+				const localVisibleUserIds = new Set<MiUser['id']>();
+				const unknownVisibleUserIds = new Set<MiUser['id']>();
+				if (note.visibleUserIds?.length) {
+					for (const id of note.visibleUserIds) {
+						if (id === user.id) continue;
+						const knownUser = knownUsersById.get(id);
+						if (knownUser != null) {
+							if (knownUser.host === null) {
+								localVisibleUserIds.add(id);
+							}
+						} else {
+							unknownVisibleUserIds.add(id);
+						}
+					}
+				}
+				if (unknownVisibleUserIds.size > 0) {
+					const localUsers = await this.usersRepository.find({
+						where: {
+							id: In(Array.from(unknownVisibleUserIds)),
+							host: IsNull(),
+						},
+						select: { id: true },
+					});
+					for (const u of localUsers) {
+						localVisibleUserIds.add(u.id);
+					}
+				}
+
+				const localUserIdsToCheck = new Set<MiUser['id']>(mentionedLocalUserIds);
+				for (const id of localVisibleUserIds) {
+					localUserIdsToCheck.add(id);
+				}
 				const userIds = Array.from(localUserIdsToCheck);
 
 				// Bulk fetch profiles and followings once.
@@ -1036,48 +1083,70 @@ export class NoteCreateService implements OnApplicationShutdown {
 
 						if (!isThreadMuted) {
 							nm.push(data.reply.userId, 'reply');
-							this.globalEventService.publishMainStream(data.reply.userId, 'reply', noteObj);
-							this.webhookService.enqueueUserWebhook(data.reply.userId, 'reply', { note: noteObj });
+
+							// noteObj は skipHide で pack されているため、受信者向けに pack し直す
+							const packedForReplyUser = await this.noteEntityService.pack(note, { id: data.reply.userId }, { detail: true });
+							if (!packedForReplyUser.isHidden) {
+								this.globalEventService.publishMainStream(data.reply.userId, 'reply', packedForReplyUser);
+								this.webhookService.enqueueUserWebhook(data.reply.userId, 'reply', { note: packedForReplyUser });
+							}
 						}
 					}
 				}
 
 				// Handle notifications for 'specified' visibility notes
-				if (note.visibleUserIds?.length) {
-					const visibleUserIds = note.visibleUserIds.filter(id => id !== user.id);
+				// createMentionedEvents 側で判定・配信済みのローカルユーザーとリモートユーザーは除外し、
+				// 二重 pack / 二重イベントおよびリモートユーザーへの不要な pack・配信を防ぐ
+				const remainingVisibleUserIds = Array.from(localVisibleUserIds).filter(id => !mentionedLocalUserIds.has(id));
+				if (remainingVisibleUserIds.length > 0) {
+					for (const visibleUserId of remainingVisibleUserIds) {
+						let shouldNotify = false;
+						const recipientProfile = profilesMap.get(visibleUserId);
 
-					if (visibleUserIds.length > 0) {
-						for (const visibleUserId of visibleUserIds) {
-							let shouldNotify = false;
-							const recipientProfile = profilesMap.get(visibleUserId);
-
-							if (senderIsPrivileged) {
-								shouldNotify = true;
-							} else if (recipientProfile == null) {
-								// Profile not found, default to allowing notification.
-								shouldNotify = true;
-							} else {
-								switch (recipientProfile.receiveSpecifiedNotesFrom) {
-									case 'all':
+						if (senderIsPrivileged) {
+							shouldNotify = true;
+						} else if (recipientProfile == null) {
+							// Profile not found, default to allowing notification.
+							shouldNotify = true;
+						} else {
+							switch (recipientProfile.receiveSpecifiedNotesFrom) {
+								case 'all':
+									shouldNotify = true;
+									break;
+								case 'following':
+									// Check if recipient (visibleUserId) follows the author (user.id).
+									if (followingsMap.has(visibleUserId)) {
 										shouldNotify = true;
-										break;
-									case 'following':
-										// Check if recipient (visibleUserId) follows the author (user.id).
-										if (followingsMap.has(visibleUserId)) {
-											shouldNotify = true;
-										}
-										break;
-									case 'nobody':
-										shouldNotify = false;
-										break;
-								}
+									}
+									break;
+								case 'nobody':
+									shouldNotify = false;
+									break;
+								default:
+									shouldNotify = true;
+									break;
+							}
+						}
+
+						if (shouldNotify) {
+							const isThreadMuted = await this.noteThreadMutingsRepository.exists({
+								where: {
+									userId: visibleUserId,
+									threadId: note.threadId ?? note.id,
+								},
+							});
+							if (isThreadMuted) {
+								continue;
 							}
 
-							if (shouldNotify) {
-								// Using 'mention' type for specified notes, as they are direct message-like.
-								nm.push(visibleUserId, 'mention');
-								this.globalEventService.publishMainStream(visibleUserId, 'mention', noteObj);
-								this.webhookService.enqueueUserWebhook(visibleUserId, 'mention', { note: noteObj });
+							// Using 'mention' type for specified notes, as they are direct message-like.
+							nm.push(visibleUserId, 'mention');
+
+							// noteObj は skipHide で pack されているため、受信者向けに pack し直す
+							const packedForVisibleUser = await this.noteEntityService.pack(note, { id: visibleUserId }, { detail: true });
+							if (!packedForVisibleUser.isHidden) {
+								this.globalEventService.publishMainStream(visibleUserId, 'mention', packedForVisibleUser);
+								this.webhookService.enqueueUserWebhook(visibleUserId, 'mention', { note: packedForVisibleUser });
 							}
 						}
 					}
@@ -1099,8 +1168,13 @@ export class NoteCreateService implements OnApplicationShutdown {
 
 						if (!isThreadMuted) {
 							nm.push(data.reply.userId, 'reply');
-							this.globalEventService.publishMainStream(data.reply.userId, 'reply', noteObj);
-							this.webhookService.enqueueUserWebhook(data.reply.userId, 'reply', { note: noteObj });
+
+							// noteObj は skipHide で pack されているため、受信者向けに pack し直す
+							const packedForReplyUser = await this.noteEntityService.pack(note, { id: data.reply.userId }, { detail: true });
+							if (!packedForReplyUser.isHidden) {
+								this.globalEventService.publishMainStream(data.reply.userId, 'reply', packedForReplyUser);
+								this.webhookService.enqueueUserWebhook(data.reply.userId, 'reply', { note: packedForReplyUser });
+							}
 						}
 					}
 				}
@@ -1116,8 +1190,12 @@ export class NoteCreateService implements OnApplicationShutdown {
 
 					// Publish event
 					if ((user.id !== data.renote.userId) && data.renote.userHost === null) {
-						this.globalEventService.publishMainStream(data.renote.userId, 'renote', noteObj);
-						this.webhookService.enqueueUserWebhook(data.renote.userId, 'renote', { note: noteObj });
+						// noteObj は skipHide で pack されているため、受信者向けに pack し直す
+						const packedForRenoteUser = await this.noteEntityService.pack(note, { id: data.renote.userId }, { detail: true });
+						if (!packedForRenoteUser.isHidden) {
+							this.globalEventService.publishMainStream(data.renote.userId, 'renote', packedForRenoteUser);
+							this.webhookService.enqueueUserWebhook(data.renote.userId, 'renote', { note: packedForRenoteUser });
+						}
 					}
 				}
 			}
@@ -1157,7 +1235,7 @@ export class NoteCreateService implements OnApplicationShutdown {
 					}
 
 					if (['public', 'public_non_ltl'].includes(note.visibility)) {
-						this.relayService.deliverToRelays(user, noteActivity);
+						this.relayService.deliverToRelays(user, noteActivity, data.deliveryTargets ?? undefined);
 					}
 
 					if (data.renote && data.renote.userHost === null && ['followers'].includes(data.renote.visibility)) {
@@ -1170,9 +1248,12 @@ export class NoteCreateService implements OnApplicationShutdown {
 						}
 
 						// フォロワーに配送
+						// 元ノートの配送先制御を優先する。リノート側の制御だけを見ると、
+						// 元ノートで除外したサーバーへ本文が届いてしまう
 						if (['public', 'home', 'followers'].includes(data.renote.visibility)) {
-							if (data.deliveryTargets) {
-								dmRenote.addSelectiveFollowersRecipe(data.deliveryTargets);
+							const renoteDeliveryTargets = data.renote.deliveryTargets ?? data.deliveryTargets;
+							if (renoteDeliveryTargets) {
+								dmRenote.addSelectiveFollowersRecipe(renoteDeliveryTargets);
 							} else {
 								dmRenote.addFollowersRecipe();
 							}
@@ -1506,9 +1587,20 @@ export class NoteCreateService implements OnApplicationShutdown {
 			prohibitedWords = this.meta.prohibitedWords;
 		}
 
+		if (prohibitedWords.length === 0) {
+			return false;
+		}
+
 		if (
 			this.utilityService.isKeyWordIncluded(
-				this.utilityService.concatNoteContentsForKeyWordCheck(content),
+				this.utilityService.concatNoteContentsForKeyWordCheck({
+					...content,
+					others: [
+						...(content.others ?? []),
+						...extractUrlsForKeyWordCheck(content.cw ?? ''),
+						...extractUrlsForKeyWordCheck(content.text ?? ''),
+					],
+				}),
 				prohibitedWords,
 			)
 		) {

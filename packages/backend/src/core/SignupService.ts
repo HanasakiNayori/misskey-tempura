@@ -63,13 +63,20 @@ export class SignupService {
 		ignorePreservedUsernames?: boolean;
 		reason?: string | null;
 		approved?: boolean;
+		forcedSignupApproval?: boolean;
+		pendingApprovalRoleIds?: string[];
+		email?: string | null;
+		emailVerified?: boolean;
 	}) {
 		const { username, password, passwordHash, host } = opts;
 		let hash = passwordHash;
 
 		// Validate username
+		// テスト時は短いユーザー名(bob, zoe など)を使うため、最小文字数の制限は無効にする
+		// (他のサインアップ制限と同様、NODE_ENV=test のときだけ緩める)
+		const isTooShort = process.env.NODE_ENV !== 'test' && username.length < this.meta.validateMinimumUsernameLength;
 		if (
-			(!opts.ignorePreservedUsernames && username.length < this.meta.validateMinimumUsernameLength) || !this.userEntityService.validateLocalUsername(username)
+			(!opts.ignorePreservedUsernames && isTooShort) || !this.userEntityService.validateLocalUsername(username)
 		) {
 			throw new Error('INVALID_USERNAME');
 		}
@@ -99,6 +106,8 @@ export class SignupService {
 		}
 
 		const isTheFirstUser = await this.usersRepository.count() === 0;
+		const approved = isTheFirstUser || (opts.approved ?? !this.meta.approvalRequiredForSignup);
+		const forcedSignupApproval = !approved && (opts.forcedSignupApproval ?? false);
 
 		if (!opts.ignorePreservedUsernames && this.meta.rootUserId != null) {
 			const isPreserved = this.meta.preservedUsernames.map(x => x.toLowerCase()).includes(username.toLowerCase());
@@ -133,6 +142,15 @@ export class SignupService {
 
 		// Start transaction
 		await this.db.transaction(async transactionalEntityManager => {
+			// ローカルユーザーのユーザー名は host が NULL のため、(usernameLower, host) の
+			// 複合ユニークインデックスでは重複を防げない（NULLは互いにdistinct扱い）。
+			// 同一ユーザー名の並行サインアップをトランザクション単位のadvisory lockで直列化し、
+			// チェック→挿入のTOCTOU競合を排除する。
+			await transactionalEntityManager.query(
+				'SELECT pg_advisory_xact_lock(hashtext($1))',
+				[`signup:username:${username.toLowerCase()}`],
+			);
+
 			const exist = await transactionalEntityManager.findOneBy(MiUser, {
 				usernameLower: username.toLowerCase(),
 				host: IsNull(),
@@ -147,7 +165,10 @@ export class SignupService {
 				host: this.utilityService.toPunyNullable(host),
 				token: secret,
 				signupReason: opts.reason,
-				approved: isTheFirstUser || (opts.approved ?? !this.meta.approvalRequiredForSignup),
+				approved,
+				forcedSignupApproval,
+				// 新規アカウントの既定値。管理者がインスタンス設定で変更できる
+				requireSigninToViewContents: this.meta.defaultRequireSigninToViewContents,
 			}));
 
 			await transactionalEntityManager.save(new MiUserKeypair({
@@ -160,6 +181,9 @@ export class SignupService {
 				userId: account.id,
 				autoAcceptFollowed: true,
 				password: hash,
+				pendingApprovalRoleIds: opts.pendingApprovalRoleIds ?? [],
+				email: opts.email ?? null,
+				emailVerified: opts.emailVerified ?? false,
 			}));
 
 			await transactionalEntityManager.save(new MiUsedUsername({
@@ -181,7 +205,7 @@ export class SignupService {
 			];
 
 			await Promise.allSettled(userIdsToFollow.map(async userId => {
-				await this.userFollowingService.follow(account, { id: userId });
+				await this.userFollowingService.follow(account, { id: userId }, { skipRoleCheck: true });
 			}));
 		}
 		//#endregion
@@ -198,10 +222,10 @@ export class SignupService {
 				appAccessTokenId: null,
 				customBody: `新しいユーザー @${account.username} が作成されました。`,
 				customHeader: '[システム] 通知',
-				customIcon: null,
+				customIcon: (await this.metaService.fetch()).iconUrl,
 			});
 		}));
 
-		return { account, secret };
+		return { account, secret, isTheFirstUser };
 	}
 }

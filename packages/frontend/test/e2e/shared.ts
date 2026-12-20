@@ -94,6 +94,34 @@ export async function acceptSignupRules(page: Page): Promise<void> {
 	await page.getByTestId('signup-rules-continue').click();
 }
 
+/**
+ * fork固有の招待コード確認ステップを捌く。
+ * invitationCode が与えられた場合は入力して確認し、そうでない場合は
+ * 「招待コードなしで進む」で登録フォームへ進む。
+ */
+export async function acceptSignupInviteCheck(page: Page, invitationCode?: string): Promise<void> {
+	if (invitationCode == null) {
+		// disableRegistration=false なら「招待コードなしで進む」でスキップできる
+		if (await page.getByTestId('signup-invite-skip').isVisible().catch(() => false)) {
+			await page.getByTestId('signup-invite-skip').click();
+			return;
+		}
+		throw new Error('signup invite check requires an invitation code on this instance');
+	}
+	await page.locator('#invite-code').locator('input').fill(invitationCode);
+	const inviteCheck = page.waitForResponse((response) => {
+		return response.url().endsWith('/api/invite/check') && response.request().method() === 'POST';
+	}, { timeout: 30_000 });
+	await page.getByTestId('signup-invite-check').click();
+	const response = await inviteCheck;
+	assertOk(response.status(), "/api/invite/check");
+	const result = await response.json() as { isValid?: unknown } | null;
+	if (result == null || result.isValid !== true) {
+		throw new Error('/api/invite/check rejected the invitation code');
+	}
+	await page.getByTestId('signup-invite-confirm').click();
+}
+
 export async function signupThroughUi(
 	page: Page,
 	options: {
@@ -104,17 +132,30 @@ export async function signupThroughUi(
 ): Promise<void> {
 	await page.getByTestId('signup').click();
 	await acceptSignupRules(page);
+	await acceptSignupInviteCheck(page, options.invitationCode);
 
 	await locateMkInput(page, 'signup-username').fill(options.username);
 	await locateMkInput(page, 'signup-password').fill(options.password);
 	await locateMkInput(page, 'signup-password-retype').fill(options.password);
-	await locateMkInput(page, 'signup-invitation-code').fill(options.invitationCode ?? DEFAULT_INVITATION_CODE);
+	// 招待コード確認ステップで入力済みの場合はフォーム側の入力はスキップする
+	if (options.invitationCode == null) {
+		await locateMkInput(page, 'signup-invitation-code').fill(DEFAULT_INVITATION_CODE);
+	}
+
+	// 招待コード確認・ユーザー名チェック等の非同期バリデーション中はsubmitがdisabled。
+	// disabledのままclickのactionability待ちに入るとレスポンス待ちが先にタイムアウトするので、
+	// 先に有効化を待ってからレスポンス待ちを開始する。
+	const submit = page.getByTestId('signup-submit');
+	await submit.waitFor({ state: 'visible' });
+	const submitHandle = await submit.elementHandle();
+	await page.waitForFunction((el) => !(el as HTMLButtonElement).disabled, submitHandle, { timeout: 30_000 });
 
 	const signupResponse = waitApiResponse(page, '/api/signup');
-	await page.getByTestId('signup-submit').click();
+	await submit.click();
 	await signupResponse;
 }
 
+// 表示に時間がかかるのでPlaywrightのデフォルトのタイムアウトだと間に合わない
 export async function closeUserSetupDialog(page: Page, timeout = 30_000): Promise<void> {
 	await page.locator('[data-testid="user-setup-dialog"] [data-testid="modal-window-close"]').click({ timeout });
 	await page.getByTestId('modal-dialog-ok').click();

@@ -3,7 +3,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { describe, expect, test, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
+import * as fs from 'node:fs';
+import { PassThrough, Readable } from 'node:stream';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import Fastify from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import multipart from '@fastify/multipart';
 import { ApiCallService } from '@/server/api/ApiCallService.js';
 import Logger from '@/logger.js';
 import { envOption } from '@/env.js';
@@ -11,14 +17,43 @@ import { logManager } from '@/logging/logging-runtime.js';
 import { PrettyConsoleBackend } from '@/logging/PrettyConsoleBackend.js';
 import type { LogBackend } from '@/logging/LogBackend.js';
 import type { LogRecord } from '@/logging/types.js';
+import type { MiLocalUser } from '@/models/User.js';
+
+const { createTempCleanupMock } = vi.hoisted(() => ({
+	createTempCleanupMock: vi.fn(),
+}));
+
+vi.mock('@/misc/create-temp.js', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('@/misc/create-temp.js')>();
+	return {
+		...actual,
+		createTemp: async () => {
+			const [tempPath, originalCleanup] = await actual.createTemp();
+			const wrappedCleanup = () => {
+				createTempCleanupMock(tempPath);
+				originalCleanup();
+				fs.rmSync(tempPath, { force: true });
+			};
+			return [tempPath, wrappedCleanup] as [string, () => void];
+		},
+	};
+});
 
 /** API失敗ログを確認するための最小Fastify応答を作成します。 */
-function createReply() {
+function createReply(raw?: EventEmitter & { writableEnded: boolean; destroyed: boolean }) {
 	return {
 		code: vi.fn(),
 		header: vi.fn(),
 		send: vi.fn(),
+		...(raw != null ? { raw } : {}),
 	};
+}
+
+function createRawReply(init: { writableEnded?: boolean; destroyed?: boolean } = {}) {
+	return Object.assign(new EventEmitter(), {
+		writableEnded: init.writableEnded ?? false,
+		destroyed: init.destroyed ?? false,
+	});
 }
 
 /** APIサービスの依存関係を最小限の仮実装へ差し替えます。 */
@@ -95,5 +130,489 @@ describe('ApiCallService structured error logging', () => {
 			envOption.quiet = previousQuiet;
 			logManager.setBackend(new PrettyConsoleBackend({ output: () => undefined }));
 		}
+	});
+});
+
+describe('ApiCallService client disconnect abort propagation', () => {
+	function createPostRequest() {
+		return {
+			method: 'POST',
+			body: { text: 'hello' },
+			query: {},
+			headers: {},
+			ip: '127.0.0.1',
+		};
+	}
+
+	test('does not abort the endpoint signal on normal POST completion (close with writableEnded: true)', async () => {
+		const { service } = createService();
+		try {
+			const raw = createRawReply({ writableEnded: false, destroyed: false });
+			const reply = createReply(raw);
+			let capturedSignal: AbortSignal | undefined;
+			const endpoint = {
+				name: 'notes/llm-gen',
+				meta: {},
+				params: {},
+				exec: vi.fn(async (_data, _user, _token, _file, _ip, _headers, signal?: AbortSignal) => {
+					capturedSignal = signal;
+					raw.writableEnded = true;
+					raw.emit('close');
+					return { ok: true };
+				}),
+			};
+
+			await service.handleRequest(endpoint as never, createPostRequest() as never, reply as never);
+
+			expect(capturedSignal).toBeInstanceOf(AbortSignal);
+			expect(capturedSignal?.aborted).toBe(false);
+			expect(reply.send).toHaveBeenCalledWith({ ok: true });
+			expect(raw.listenerCount('close')).toBe(0);
+		} finally {
+			service.dispose();
+		}
+	});
+
+	test('aborts the endpoint signal, detaches the listener, and finishes silently on client disconnect', async () => {
+		const write = vi.fn<LogBackend['write']>();
+		logManager.setBackend({ write });
+		const previousQuiet = envOption.quiet;
+		envOption.quiet = false;
+		const { service, telemetryService } = createService();
+		try {
+			const raw = createRawReply({ writableEnded: false, destroyed: false });
+			const reply = createReply(raw);
+			let capturedSignal: AbortSignal | undefined;
+			let finishExec!: (err: Error) => void;
+			let markExecStarted!: () => void;
+			const execStarted = new Promise<void>((resolve) => {
+				markExecStarted = resolve;
+			});
+			const endpoint = {
+				name: 'notes/llm-gen',
+				meta: {},
+				params: {},
+				exec: vi.fn((_data, _user, _token, _file, _ip, _headers, signal?: AbortSignal) => {
+					capturedSignal = signal;
+					markExecStarted();
+					return new Promise((_res, reject) => {
+						finishExec = reject;
+					});
+				}),
+			};
+
+			const pending = service.handleRequest(endpoint as never, createPostRequest() as never, reply as never);
+			await execStarted;
+
+			expect(capturedSignal?.aborted).toBe(false);
+			raw.destroyed = true;
+			raw.emit('close');
+			expect(capturedSignal?.aborted).toBe(true);
+
+			finishExec(new DOMException('The operation was aborted.', 'AbortError'));
+			await pending;
+
+			expect(reply.send).not.toHaveBeenCalled();
+			expect(reply.code).not.toHaveBeenCalled();
+			expect(write).not.toHaveBeenCalled();
+			expect(telemetryService.captureMessage).not.toHaveBeenCalled();
+			expect(raw.listenerCount('close')).toBe(0);
+		} finally {
+			service.dispose();
+			envOption.quiet = previousQuiet;
+			logManager.setBackend(new PrettyConsoleBackend({ output: () => undefined }));
+		}
+	});
+
+	test('skips sending a response if the client disconnects before exec resolves', async () => {
+		const { service } = createService();
+		try {
+			const raw = createRawReply({ writableEnded: false, destroyed: false });
+			const reply = createReply(raw);
+			const endpoint = {
+				name: 'notes/llm-gen',
+				meta: {},
+				params: {},
+				exec: vi.fn(async () => {
+					raw.destroyed = true;
+					raw.emit('close');
+					return { ok: true };
+				}),
+			};
+
+			await service.handleRequest(endpoint as never, createPostRequest() as never, reply as never);
+
+			expect(reply.send).not.toHaveBeenCalled();
+			expect(raw.listenerCount('close')).toBe(0);
+		} finally {
+			service.dispose();
+		}
+	});
+
+	test('handles already-destroyed reply.raw without invoking exec or leaking listeners', async () => {
+		const { service } = createService();
+		try {
+			const raw = createRawReply({ writableEnded: false, destroyed: true });
+			const reply = createReply(raw);
+			const endpoint = {
+				name: 'notes/llm-gen',
+				meta: {},
+				params: {},
+				exec: vi.fn(),
+			};
+
+			await service.handleRequest(endpoint as never, createPostRequest() as never, reply as never);
+
+			expect(endpoint.exec).not.toHaveBeenCalled();
+			expect(reply.send).not.toHaveBeenCalled();
+			expect(raw.listenerCount('close')).toBe(0);
+		} finally {
+			service.dispose();
+		}
+	});
+
+	test('works with mock replies that omit reply.raw', async () => {
+		const { service } = createService();
+		try {
+			const reply = createReply();
+			let capturedSignal: AbortSignal | undefined;
+			const endpoint = {
+				name: 'notes/llm-gen',
+				meta: {},
+				params: {},
+				exec: vi.fn(async (_data, _user, _token, _file, _ip, _headers, signal?: AbortSignal) => {
+					capturedSignal = signal;
+					return { ok: true };
+				}),
+			};
+
+			await service.handleRequest(endpoint as never, createPostRequest() as never, reply as never);
+
+			expect(capturedSignal).toBeInstanceOf(AbortSignal);
+			expect(capturedSignal?.aborted).toBe(false);
+			expect(reply.send).toHaveBeenCalledWith({ ok: true });
+		} finally {
+			service.dispose();
+		}
+	});
+
+	test('still logs and reports non-AbortError thrown after client disconnect without sending a response', async () => {
+		const write = vi.fn<LogBackend['write']>();
+		logManager.setBackend({ write });
+		const previousQuiet = envOption.quiet;
+		envOption.quiet = false;
+		const { service, telemetryService } = createService();
+		try {
+			const raw = createRawReply({ writableEnded: false, destroyed: false });
+			const reply = createReply(raw);
+			let capturedSignal: AbortSignal | undefined;
+			let finishExec!: (err: Error) => void;
+			let markExecStarted!: () => void;
+			const execStarted = new Promise<void>((resolve) => {
+				markExecStarted = resolve;
+			});
+			const endpoint = {
+				name: 'notes/llm-gen',
+				meta: {},
+				params: {},
+				exec: vi.fn((_data, _user, _token, _file, _ip, _headers, signal?: AbortSignal) => {
+					capturedSignal = signal;
+					markExecStarted();
+					return new Promise((_res, reject) => {
+						finishExec = reject;
+					});
+				}),
+			};
+
+			const pending = service.handleRequest(endpoint as never, createPostRequest() as never, reply as never);
+			await execStarted;
+
+			raw.destroyed = true;
+			raw.emit('close');
+			expect(capturedSignal?.aborted).toBe(true);
+
+			finishExec(new Error('db failure'));
+			await pending;
+
+			expect(write).toHaveBeenCalledTimes(1);
+			const record = write.mock.calls[0][0] as LogRecord;
+			expect(record).toMatchObject({
+				level: 'error',
+				eventName: 'api.endpoint.failed',
+				error: { type: 'Error', message: 'db failure' },
+			});
+			expect(telemetryService.captureMessage).toHaveBeenCalledTimes(1);
+			expect(telemetryService.captureMessage).toHaveBeenCalledWith(
+				'Internal error occurred in notes/llm-gen: db failure',
+				expect.objectContaining({ level: 'error' }),
+			);
+			expect(reply.send).not.toHaveBeenCalled();
+			expect(reply.code).not.toHaveBeenCalled();
+			expect(raw.listenerCount('close')).toBe(0);
+		} finally {
+			service.dispose();
+			envOption.quiet = previousQuiet;
+			logManager.setBackend(new PrettyConsoleBackend({ output: () => undefined }));
+		}
+	});
+
+	test('aborts signal, detaches listener, skips reply.send, and cleans up temp file on handleMultipartRequest client disconnect', async () => {
+		createTempCleanupMock.mockClear();
+		const write = vi.fn<LogBackend['write']>();
+		logManager.setBackend({ write });
+		const previousQuiet = envOption.quiet;
+		envOption.quiet = false;
+		const { service, telemetryService } = createService();
+		let tempFilePath: string | undefined;
+		try {
+			const raw = createRawReply({ writableEnded: false, destroyed: false });
+			const reply = createReply(raw);
+			let capturedSignal: AbortSignal | undefined;
+			let finishExec!: (err: Error) => void;
+			let markExecStarted!: () => void;
+			const execStarted = new Promise<void>((resolve) => {
+				markExecStarted = resolve;
+			});
+			const endpoint = {
+				name: 'drive/files/create',
+				meta: { requireFile: true },
+				params: {},
+				exec: vi.fn((_data, _user, _token, file, _ip, _headers, signal?: AbortSignal) => {
+					capturedSignal = signal;
+					tempFilePath = file?.path;
+					expect(tempFilePath).toEqual(expect.any(String));
+					expect(fs.existsSync(tempFilePath!)).toBe(true);
+					markExecStarted();
+					return new Promise((_res, reject) => {
+						finishExec = reject;
+					});
+				}),
+			};
+			const fileStream = Object.assign(Readable.from([Buffer.from('multipart payload')]), {
+				truncated: false,
+			});
+			const request = {
+				method: 'POST',
+				headers: {},
+				query: {},
+				ip: '127.0.0.1',
+				files: vi.fn().mockReturnValue({
+					next: vi.fn()
+						.mockResolvedValueOnce({
+							done: false,
+							value: {
+								file: fileStream,
+								filename: 'upload.txt',
+								fields: {},
+							},
+						})
+						.mockResolvedValueOnce({ done: true }),
+				}),
+			};
+
+			const pending = service.handleMultipartRequest(endpoint as never, request as never, reply as never);
+			await execStarted;
+
+			expect(capturedSignal?.aborted).toBe(false);
+			raw.destroyed = true;
+			raw.emit('close');
+			expect(capturedSignal?.aborted).toBe(true);
+
+			finishExec(new DOMException('The operation was aborted.', 'AbortError'));
+			await pending;
+
+			expect(reply.send).not.toHaveBeenCalled();
+			expect(reply.code).not.toHaveBeenCalled();
+			expect(write).not.toHaveBeenCalled();
+			expect(telemetryService.captureMessage).not.toHaveBeenCalled();
+			expect(raw.listenerCount('close')).toBe(0);
+			expect(createTempCleanupMock).toHaveBeenCalledTimes(1);
+			expect(createTempCleanupMock).toHaveBeenCalledWith(tempFilePath);
+			expect(fs.existsSync(tempFilePath!)).toBe(false);
+		} finally {
+			if (tempFilePath) {
+				fs.rmSync(tempFilePath, { force: true });
+			}
+			service.dispose();
+			envOption.quiet = previousQuiet;
+			logManager.setBackend(new PrettyConsoleBackend({ output: () => undefined }));
+		}
+	});
+});
+
+describe('ApiCallService IP logging', () => {
+	const values = vi.fn();
+	let service: ApiCallService;
+	let histories: Map<string, Set<string>>;
+
+	function logIp(userId: string, ip: string) {
+		service['logIp']({ ip } as FastifyRequest, { id: userId } as MiLocalUser);
+	}
+
+	function insertedIps() {
+		return values.mock.calls.map(([value]) => `${value.userId}/${value.ip}`);
+	}
+
+	beforeEach(() => {
+		values.mockReset();
+		histories = new Map();
+		const queryBuilder = {
+			insert: () => queryBuilder,
+			values: (value: unknown) => {
+				values(value);
+				return queryBuilder;
+			},
+			orIgnore: () => queryBuilder,
+			execute: () => Promise.resolve(),
+		};
+		service = Object.assign(Object.create(ApiCallService.prototype) as ApiCallService, {
+			meta: { enableIpLogging: true },
+			userIpHistories: histories,
+			userIpsRepository: { createQueryBuilder: () => queryBuilder },
+		});
+	});
+
+	test('records each IP of a user only once while it is remembered', () => {
+		logIp('alice', '192.0.2.1');
+		logIp('alice', '192.0.2.1');
+		logIp('alice', '192.0.2.2');
+
+		expect(insertedIps()).toEqual(['alice/192.0.2.1', 'alice/192.0.2.2']);
+	});
+
+	test('does nothing when IP logging is disabled', () => {
+		Object.assign(service, { meta: { enableIpLogging: false } });
+
+		logIp('alice', '192.0.2.1');
+
+		expect(values).not.toHaveBeenCalled();
+		expect(histories.size).toBe(0);
+	});
+
+	test('remembers at most 32 IPs per user, forgetting the oldest first', () => {
+		for (let i = 0; i < 33; i++) logIp('alice', `192.0.2.${i}`);
+
+		expect(histories.get('alice')!.size).toBe(32);
+		expect(histories.get('alice')!.has('192.0.2.0')).toBe(false);
+
+		// 忘れたIPは再度INSERTされる (ユニーク制約とorIgnoreにより記録内容は変わらない)
+		logIp('alice', '192.0.2.0');
+		expect(insertedIps().filter(x => x === 'alice/192.0.2.0')).toHaveLength(2);
+	});
+
+	test('remembers at most 20000 users, forgetting the oldest first', () => {
+		for (let i = 0; i < 20_001; i++) logIp(`user-${i}`, '192.0.2.1');
+
+		expect(histories.size).toBe(20_000);
+		expect(histories.has('user-0')).toBe(false);
+		expect(histories.has('user-20000')).toBe(true);
+	});
+});
+
+describe('ApiCallService multipart requests', () => {
+	const BOUNDARY = 'boundary';
+
+	type Part = { name: string; value: string; filename?: string };
+
+	function createBody(parts: Part[], end = true): Buffer {
+		const chunks = parts.map(({ name, value, filename }) => filename != null
+			? `--${BOUNDARY}\r\nContent-Disposition: form-data; name="${name}"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n${value}\r\n`
+			: `--${BOUNDARY}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`);
+		if (end) chunks.push(`--${BOUNDARY}--\r\n`);
+		return Buffer.from(chunks.join(''));
+	}
+
+	const file: Part = { name: 'file', value: 'x', filename: 'a.bin' };
+
+	// ファイルの終わりを確定させるため、次のパートの値の手前までを先に送り、残りを遅らせる
+	function splitAfterFile(before: Part[], after: Part[]): [Buffer, Buffer] {
+		const body = createBody([...before, file, ...after]).toString();
+		const index = body.indexOf('\r\n\r\n', body.indexOf(`name="${after[0].name}"`)) + 4;
+		return [Buffer.from(body.slice(0, index)), Buffer.from(body.slice(index))];
+	}
+
+	let service: ApiCallService;
+	let call: ReturnType<typeof vi.fn>;
+	let app: FastifyInstance;
+
+	beforeEach(async () => {
+		service = createService().service;
+		call = vi.fn(async () => ({ ok: true }));
+		Object.defineProperty(service, 'call', { value: call });
+
+		app = Fastify();
+		await app.register(multipart, {
+			limits: { fileSize: 1024, files: 1, fields: 3, fieldSize: 8, parts: 4 },
+		});
+		app.post('/upload', async (request, reply) => {
+			await service.handleMultipartRequest({ name: 'drive/files/create', meta: {}, params: {}, exec: vi.fn() } as never, request as never, reply);
+			return reply;
+		});
+	});
+
+	afterEach(async () => {
+		await app.close();
+		service.dispose();
+	});
+
+	async function post(body: Buffer, delayedBody?: Buffer) {
+		const payload = new PassThrough();
+		payload.write(body);
+		if (delayedBody == null) {
+			payload.end();
+		} else {
+			setTimeout(() => payload.end(delayedBody), 50);
+		}
+		return await app.inject({
+			method: 'POST',
+			url: '/upload',
+			headers: { 'content-type': `multipart/form-data; boundary=${BOUNDARY}` },
+			payload,
+		});
+	}
+
+	test('fields sent after the file are passed to the endpoint', async () => {
+		const res = await post(...splitAfterFile([{ name: 'i', value: 'token' }], [{ name: 'name', value: 'a.png' }, { name: 'comment', value: 'hello' }]));
+
+		expect(res.statusCode).toBe(200);
+		expect(call).toHaveBeenCalledOnce();
+		expect(call.mock.calls[0][3]).toEqual({ i: 'token', name: 'a.png', comment: 'hello' });
+	});
+
+	test.each([
+		['before', createBody([{ name: 'comment', value: 'x'.repeat(9) }, file]), undefined],
+		['after', ...splitAfterFile([], [{ name: 'comment', value: 'x'.repeat(9) }])],
+	])('too long field %s the file', async (_, body, delayedBody) => {
+		const res = await post(body, delayedBody);
+
+		expect(res.statusCode).toBe(413);
+		expect(call).not.toHaveBeenCalled();
+	});
+
+	test.each([
+		['before', [...Array.from({ length: 4 }, (_, i) => ({ name: `f${i}`, value: 'x' })), file]],
+		['after', [file, ...Array.from({ length: 4 }, (_, i) => ({ name: `f${i}`, value: 'x' }))]],
+	])('too many fields %s the file', async (_, parts) => {
+		const res = await post(createBody(parts));
+
+		expect(res.statusCode).toBe(413);
+		expect(call).not.toHaveBeenCalled();
+	});
+
+	test('too many files', async () => {
+		const res = await post(createBody([file, { ...file, name: 'file2' }]));
+
+		expect(res.statusCode).toBe(413);
+		expect(call).not.toHaveBeenCalled();
+	});
+
+	test.each([
+		['no file', createBody([{ name: 'i', value: 'token' }])],
+		['unterminated body', createBody([file, { name: 'name', value: 'a' }], false)],
+	])('malformed request: %s', async (_, body) => {
+		const res = await post(body);
+
+		expect(res.statusCode).toBe(400);
+		expect(call).not.toHaveBeenCalled();
 	});
 });

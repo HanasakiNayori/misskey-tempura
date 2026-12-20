@@ -71,7 +71,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 										:style="role.isRainbow || !role.color ? {} : { '--color': role.color }"
 									>
 										<MkA v-adaptive-bg :to="`/roles/${role.id}`">
-											<img v-if="role.iconUrl" style="height: 1.3em; vertical-align: -22%;" :src="role.iconUrl"/>
+											<img v-if="role.iconUrl" style="height: 1.3em; vertical-align: -22%;" :src="getProxiedImageUrl(role.iconUrl, 'preview')"/>
 											{{ role.name }}
 										</MkA>
 									</span>
@@ -96,7 +96,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 								</div>
 							</MkFoldableSection>
 							<div v-if="iAmModerator" class="moderationNote">
-								<MkTextarea v-if="editModerationNote || (moderationNote != null && moderationNote !== '')" v-model="moderationNote" manualSave>
+								<MkTextarea v-if="editModerationNote || (moderationNote != null && moderationNote !== '')" v-model="moderationNote" manualSave @savingStateChange="(changed) => { isModerationNoteDirty = changed; }">
 									<template #label>{{ i18n.ts.moderationNote }}</template>
 									<template #caption>{{ i18n.ts.moderationNoteDescription }}</template>
 								</MkTextarea>
@@ -135,10 +135,20 @@ SPDX-License-Identifier: AGPL-3.0-only
 									<dt class="name"><i class="ti ti-cake ti-fw"></i> {{ i18n.ts.birthday }}</dt>
 									<dd class="value">{{ user.birthday.replace('-', '/').replace('-', '/') }} ({{ i18n.tsx.yearsOld({ age }) }})</dd>
 								</dl>
-								<dl class="field">
+								<dl v-if="user.host == null" class="field">
 									<dt class="name"><i class="ti ti-calendar ti-fw"></i> {{ i18n.ts.registeredDate }}</dt>
 									<dd class="value">{{ dateString(user.createdAt) }} (<MkTime :time="user.createdAt"/>)</dd>
 								</dl>
+								<template v-else>
+									<dl v-if="user.registeredAt" class="field">
+										<dt class="name"><i class="ti ti-calendar ti-fw"></i> {{ i18n.ts.registeredDate }}</dt>
+										<dd class="value">{{ dateString(user.registeredAt) }} (<MkTime :time="user.registeredAt"/>)</dd>
+									</dl>
+									<dl class="field">
+										<dt class="name"><i class="ti ti-calendar ti-fw"></i> {{ i18n.ts.observedDate }}</dt>
+										<dd class="value">{{ dateString(user.createdAt) }} (<MkTime :time="user.createdAt"/>)</dd>
+									</dl>
+								</template>
 							</div>
 							<div v-if="user.fields.length > 0" class="fields">
 								<dl v-for="(field, i) in user.fields" :key="i" class="field">
@@ -197,13 +207,13 @@ SPDX-License-Identifier: AGPL-3.0-only
 							</template>
 						</div>
 						<template v-if="narrow && !user.isBlocked">
-							<MkLazy v-if="user.ListenBrainz && listenbrainzdata">
+							<MkLazy v-if="listenbrainzUsername">
 								<XListenBrainz :key="user.id" :user="user" :collapsed="true"/>
 							</MkLazy>
 						</template>
 						<div v-if="!disableNotes && !user.isBlocked && !user.hideNoteFromOverview">
 							<MkLazy>
-								<XTimeline :user="user"/>
+								<XTimeline ref="timelineEl" :user="user"/>
 							</MkLazy>
 						</div>
 						<div v-if="user.isBlocked" class="_fullinfo">
@@ -217,7 +227,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 				<div v-if="!narrow && !user.isBlocked" class="sub _gaps" style="container-type: inline-size;">
 					<XFiles :key="user.id" :user="user" @showMore="emit('showMoreFiles')"/>
 					<XActivity v-if="!user.hideActivity" :key="user.id" :user="user"/>
-					<XListenBrainz v-if="user.ListenBrainz && listenbrainzdata" :key="user.id" :user="user"/>
+					<XListenBrainz v-if="listenbrainzUsername" :key="user.id" :user="user"/>
 				</div>
 			</template>
 		</div>
@@ -229,7 +239,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 import { defineAsyncComponent, computed, onMounted, onUnmounted, onActivated, onDeactivated, nextTick, watch, ref, useTemplateRef } from 'vue';
 import * as Misskey from 'misskey-js';
 import { getScrollContainer } from '@@/js/scroll.js';
+import type XTimeline_TypeReferenceOnly from './index.timeline.vue';
 import MkNote from '@/components/MkNote.vue';
+import { getProxiedImageUrl } from '@/utility/media-proxy.js';
 import MkFollowButton from '@/components/MkFollowButton.vue';
 import MkAccountMoved from '@/components/MkAccountMoved.vue';
 import MkFukidashi from '@/components/MkFukidashi.vue';
@@ -241,7 +253,7 @@ import MkButton from '@/components/MkButton.vue';
 import MkFoldableSection from '@/components/MkFoldableSection.vue';
 import { getUserMenu } from '@/utility/get-user-menu.js';
 import number from '@/filters/number.js';
-import { userPage } from '@/filters/user.js';
+import { userPage } from '@@/js/user.js';
 import * as os from '@/os.js';
 import { i18n } from '@/i18n.js';
 import { $i, iAmModerator } from '@/i.js';
@@ -250,7 +262,7 @@ import { confetti } from '@/utility/confetti.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { isFollowingVisibleForMe, isFollowersVisibleForMe } from '@/utility/isFfVisibleForMe.js';
 import { useRouter } from '@/router.js';
-import { getStaticImageUrl } from '@/utility/media-proxy.js';
+import { getStaticImageUrl, rewriteProxiedImageUrl } from '@/utility/media-proxy.js';
 import { editNickname } from '@/utility/edit-nickname';
 import MkSparkle from '@/components/MkSparkle.vue';
 import { prefer } from '@/preferences.js';
@@ -280,9 +292,12 @@ const XListenBrainz = defineAsyncComponent(() => import('./index.listenbrainz.vu
 
 const props = withDefaults(defineProps<{
 	user: Misskey.entities.UserDetailed & { communityRoles?: Misskey.entities.RoleLite[] };
+	/** Refetches the user in place. Supplied by the parent page. */
+	refreshUser?: () => Promise<void>;
 	/** Test only; MkNotesTimeline currently causes problems in vitest */
 	disableNotes?: boolean;
 }>(), {
+	refreshUser: undefined,
 	disableNotes: false,
 });
 
@@ -298,48 +313,35 @@ const narrow = ref<null | boolean>(null);
 const rootEl = useTemplateRef('rootEl');
 const bannerEl = useTemplateRef('bannerEl');
 const memoTextareaEl = useTemplateRef('memoTextareaEl');
+const timelineEl = useTemplateRef<InstanceType<typeof XTimeline_TypeReferenceOnly>>('timelineEl');
 const memoDraft = ref(props.user.memo);
 const isEditingMemo = ref(false);
 const moderationNote = ref(props.user.moderationNote ?? '');
 const editModerationNote = ref(false);
+const isModerationNoteDirty = ref(false);
 const translation = ref<string | null>(null);
 const translating = ref(false);
 // TODO: Enable translation detection once the service is implemented; keep false to avoid exposing unfinished UI.
 const isForeignLanguage = computed(() => false);
 
-const listenbrainzdata = ref(false);
-if (props.user.ListenBrainz) {
-	(async function() {
-		try {
-			const response = await window.fetch(`https://api.listenbrainz.org/1/user/${props.user.ListenBrainz!}/playing-now`, {
-				method: 'GET',
-				headers: {
-					'Content-Type': 'application/json',
-				},
-			});
-			const data = await response.json();
-			if (data.payload.listens && data.payload.listens.length !== 0) {
-				listenbrainzdata.value = true;
-			}
-		} catch (err) {
-			listenbrainzdata.value = false;
-		}
-	})();
-}
+const listenbrainzUsername = computed(() => props.user.listenbrainz ?? null);
 
-watch(moderationNote, async () => {
-	await misskeyApi('admin/update-user-note', { userId: props.user.id, text: moderationNote.value });
+watch(moderationNote, async (newValue) => {
+	// 再取得した値を同期しただけの場合は保存しない
+	if (newValue === (user.value.moderationNote ?? '')) return;
+	await misskeyApi('admin/update-user-note', { userId: user.value.id, text: newValue });
+	user.value = { ...user.value, moderationNote: newValue };
 });
 
 const style = computed(() => {
 	if (props.user.bannerUrl == null) return {};
 	if (prefer.s.disableShowingAnimatedImages) {
 		return {
-			backgroundImage: `url(${ getStaticImageUrl(props.user.bannerUrl) })`,
+			backgroundImage: `url(${JSON.stringify(getStaticImageUrl(props.user.bannerUrl))})`,
 		};
 	} else {
 		return {
-			backgroundImage: `url(${ props.user.bannerUrl })`,
+			backgroundImage: `url(${JSON.stringify(rewriteProxiedImageUrl(props.user.bannerUrl))})`,
 		};
 	};
 });
@@ -385,12 +387,20 @@ async function updateMemo() {
 	isEditingMemo.value = false;
 }
 
-watch([props.user], () => {
+watch(() => props.user, () => {
+	user.value = { ...props.user, communityRoles: props.user.communityRoles ?? [] };
+	// 編集中は上書きしない (入力中の内容を消してしまう)
+	if (!isModerationNoteDirty.value) moderationNote.value = props.user.moderationNote ?? '';
+	if (isEditingMemo.value) return;
 	memoDraft.value = props.user.memo;
 });
 
+// ここでは失敗は握りつぶす（Pull to Refreshがもどらなくなるので）
 async function reload() {
-	// TODO
+	await Promise.allSettled([
+		props.refreshUser?.(),
+		timelineEl.value?.reload(),
+	]);
 }
 
 let bannerParallaxResizeObserver: ResizeObserver | null = null;

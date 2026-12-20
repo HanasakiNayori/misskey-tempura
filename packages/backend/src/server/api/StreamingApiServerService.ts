@@ -10,10 +10,11 @@ import * as WebSocket from 'ws';
 import { DI } from '@/di-symbols.js';
 import type { MiAccessToken } from '@/models/_.js';
 import { bindThis } from '@/decorators.js';
-import { MiLocalUser } from '@/models/User.js';
+import type { MiLocalUser } from '@/models/User.js';
 import { UserService } from '@/core/UserService.js';
 import { AuthenticateService, AuthenticationError } from './AuthenticateService.js';
 import MainStreamConnection, { ConnectionRequest } from './stream/Connection.js';
+import { StreamingChannelFanout } from './stream/StreamingChannelFanout.js';
 import type * as http from 'node:http';
 import { ContextIdFactory, ModuleRef } from '@nestjs/core';
 
@@ -22,6 +23,7 @@ export class StreamingApiServerService {
 	#wss: WebSocket.WebSocketServer;
 	#connections = new Map<WebSocket.WebSocket, number>();
 	#cleanConnectionsIntervalId: NodeJS.Timeout | null = null;
+	#activeUsers = new Map<MiLocalUser['id'], { connections: number; intervalId: NodeJS.Timeout; }>();
 
 	constructor(
 		@Inject(DI.redisForSub)
@@ -37,6 +39,15 @@ export class StreamingApiServerService {
 	public attach(server: http.Server): void {
 		this.#wss = new WebSocket.WebSocketServer({
 			noServer: true,
+			maxPayload: 1024 * 1024, // 1MiB
+			perMessageDeflate: false,
+		});
+
+		const fanout = new StreamingChannelFanout();
+
+		this.redisForSub.on('message', (_: string, data: string) => {
+			const parsed = JSON.parse(data);
+			fanout.dispatch(parsed.channel, parsed.message);
 		});
 
 		server.on('upgrade', async (request, socket, head) => {
@@ -83,27 +94,70 @@ export class StreamingApiServerService {
 				return;
 			}
 
-			const contextId = ContextIdFactory.create();
-			this.moduleRef.registerRequestByContextId<ConnectionRequest>({
-				user,
-				token: app,
-			}, contextId);
-			const stream = await this.moduleRef.create(MainStreamConnection, contextId);
+			const revocationEvents: { type: string; body: { id?: string } | null }[] = [];
+			const captureRevocationEvent = (message: any): void => {
+				if (message?.type === 'userCredentialTokensRevoked' || message?.type === 'userTokenRegenerated') {
+					revocationEvents.push(message);
+				}
+			};
+			const hasCapturedRevocation = (): boolean => {
+				if (user == null) return false;
+				const userId = user.id;
+				return revocationEvents.some(data => data.body?.id === userId && (
+					data.type === 'userCredentialTokensRevoked' || (data.type === 'userTokenRegenerated' && app == null)
+				));
+			};
 
-			await stream.init();
+			const captureEv = new EventEmitter();
+			const detachCaptureFromFanout = fanout.attach(captureEv);
+			captureEv.on('internal', captureRevocationEvent);
+			try {
+				const contextId = ContextIdFactory.create();
+				this.moduleRef.registerRequestByContextId<ConnectionRequest>({
+					user,
+					token: app,
+				}, contextId);
+				const stream = await this.moduleRef.create(MainStreamConnection, contextId);
 
-			this.#wss.handleUpgrade(request, socket, head, (ws) => {
-				this.#wss.emit('connection', ws, request, {
-					stream, user, app,
+				await stream.init();
+
+				// 接続準備中に認証情報が失効している可能性があるため、upgrade 直前にキャッシュを使わず確認する。
+				try {
+					[user, app] = await this.authenticateService.authenticate(token, { useCache: false });
+
+					if (app !== null && !app.permission.some(p => p === 'read:account')) {
+						throw new AuthenticationError('Your app does not have necessary permissions to use websocket API.');
+					}
+				} catch (e) {
+					stream.dispose();
+					if (e instanceof AuthenticationError) {
+						socket.write([
+							'HTTP/1.1 401 Unauthorized',
+							'WWW-Authenticate: Bearer realm="Misskey", error="invalid_token", error_description="Failed to authenticate"',
+						].join('\r\n') + '\r\n\r\n');
+					} else {
+						socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
+					}
+					socket.destroy();
+					return;
+				}
+
+				if (user?.isSuspended || hasCapturedRevocation()) {
+					stream.dispose();
+					socket.write(user?.isSuspended ? 'HTTP/1.1 403 Forbidden\r\n\r\n' : 'HTTP/1.1 401 Unauthorized\r\n\r\n');
+					socket.destroy();
+					return;
+				}
+
+				this.#wss.handleUpgrade(request, socket, head, (ws) => {
+					this.#wss.emit('connection', ws, request, {
+						stream, user, app,
+					});
 				});
-			});
-		});
-
-		const globalEv = new EventEmitter();
-
-		this.redisForSub.on('message', (_: string, data: string) => {
-			const parsed = JSON.parse(data);
-			globalEv.emit('message', parsed);
+			} finally {
+				detachCaptureFromFanout();
+				captureEv.removeAllListeners();
+			}
 		});
 
 		this.#wss.on('connection', async (connection: WebSocket.WebSocket, request: http.IncomingMessage, ctx: {
@@ -111,43 +165,40 @@ export class StreamingApiServerService {
 			user: MiLocalUser | null;
 			app: MiAccessToken | null
 		}) => {
-			const { stream, user } = ctx;
+			const { stream, user, app } = ctx;
 
 			const ev = new EventEmitter();
+			// チャンネルの購読 (ev へのリスナー登録) を索引に反映するため、listen より前に登録する
+			const detachFromFanout = fanout.attach(ev);
 
-			function cloneMessage<T>(message: T): T {
-				// `parsed` comes from JSON, so it is structured-cloneable.
-				return structuredClone(message);
+			// 認証情報が失効したユーザーの既存接続は、pong を返し続けていても残さない。
+			// API トークン削除と native token 再生成の両方を対象にする。
+			function onInternalEvent(data: { type: string; body: { id?: string } | null }): void {
+				if (user == null || data.body?.id !== user.id) return;
+				if (data.type === 'userCredentialTokensRevoked' || (data.type === 'userTokenRegenerated' && app == null)) {
+					connection.terminate();
+				}
 			}
 
-			function onRedisMessage(data: any): void {
-				ev.emit(data.channel, cloneMessage(data.message));
-			}
-
-			globalEv.on('message', onRedisMessage);
-
-			await stream.listen(ev, connection);
+			ev.on('internal', onInternalEvent);
 
 			this.#connections.set(connection, Date.now());
 
-			const userUpdateIntervalId = user ? setInterval(() => {
-				this.usersService.updateLastActiveDate(user);
-			}, 1000 * 60 * 5) : null;
-			if (user) {
-				this.usersService.updateLastActiveDate(user);
-			}
+			if (user) this.onUserConnected(user);
 
 			connection.once('close', () => {
 				ev.removeAllListeners();
 				stream.dispose();
-				globalEv.off('message', onRedisMessage);
+				detachFromFanout();
 				this.#connections.delete(connection);
-				if (userUpdateIntervalId) clearInterval(userUpdateIntervalId);
+				if (user) this.onUserDisconnected(user);
 			});
 
 			connection.on('pong', () => {
 				this.#connections.set(connection, Date.now());
 			});
+
+			await stream.listen(ev, connection);
 		});
 
 		// 一定期間通信が無いコネクションは実際には切断されている可能性があるため定期的にterminateする
@@ -162,6 +213,35 @@ export class StreamingApiServerService {
 				}
 			}
 		}, 1000 * 60);
+	}
+
+	@bindThis
+	private onUserConnected(user: MiLocalUser): void {
+		const activeUser = this.#activeUsers.get(user.id);
+		if (activeUser) {
+			activeUser.connections++;
+			return;
+		}
+
+		this.usersService.updateLastActiveDate(user);
+		this.#activeUsers.set(user.id, {
+			connections: 1,
+			intervalId: setInterval(() => {
+				this.usersService.updateLastActiveDate(user);
+			}, 1000 * 60 * 5),
+		});
+	}
+
+	@bindThis
+	private onUserDisconnected(user: MiLocalUser): void {
+		const activeUser = this.#activeUsers.get(user.id);
+		if (!activeUser) return;
+
+		activeUser.connections--;
+		if (activeUser.connections <= 0) {
+			clearInterval(activeUser.intervalId);
+			this.#activeUsers.delete(user.id);
+		}
 	}
 
 	@bindThis

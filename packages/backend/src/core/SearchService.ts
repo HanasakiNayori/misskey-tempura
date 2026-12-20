@@ -4,13 +4,13 @@
  */
 
 import { Inject, Injectable } from '@nestjs/common';
-import { In } from 'typeorm';
+import { Brackets, In } from 'typeorm';
 import { DI } from '@/di-symbols.js';
 import { type Config, FulltextSearchProvider } from '@/config.js';
 import { bindThis } from '@/decorators.js';
 import { MiNote } from '@/models/Note.js';
-import type { NotesRepository } from '@/models/_.js';
-import { MiUser } from '@/models/_.js';
+import type { NotesRepository, UserProfilesRepository } from '@/models/_.js';
+import { MiUser, type MiMeta } from '@/models/_.js';
 import { sqlLikeEscape } from '@/misc/sql-like-escape.js';
 import { isUserRelated } from '@/misc/is-user-related.js';
 import { CacheService } from '@/core/CacheService.js';
@@ -45,21 +45,27 @@ export type SearchOpts = {
 	hasPoll?: 'all' | 'with' | 'without';
 	searchOperator?: 'and' | 'or';
 	excludeWords?: string[];
-	sinceDate?: number;
-	untilDate?: number;
+	advancedSyntax?: boolean;
 	rangeStartAt?: number | null;
 	rangeEndAt?: number | null;
+};
+
+export type SearchScanCursor = {
+	offset: number;
 };
 
 export type SearchPagination = {
 	untilId?: MiNote['id'];
 	sinceId?: MiNote['id'];
 	limit: number;
+	scanCursor?: SearchScanCursor;
 };
 
 function compileValue(value: V): string {
 	if (typeof value === 'string') {
-		return `'${value}'`; // TODO: escape
+		// Meilisearch のリテラルではバックスラッシュがエスケープ文字のため、
+		// シングルクォートより先にバックスラッシュをエスケープする
+		return `'${value.replace(/\\/g, '\\\\').replaceAll('\'', '\\\'')}'`;
 	} else if (typeof value === 'number') {
 		return value.toString();
 	} else if (typeof value === 'boolean') {
@@ -101,10 +107,16 @@ export class SearchService {
 		@Inject(DI.notesRepository)
 		private notesRepository: NotesRepository,
 
+		@Inject(DI.userProfilesRepository)
+		private userProfilesRepository: UserProfilesRepository,
+
 		private cacheService: CacheService,
 		private queryService: QueryService,
 		private idService: IdService,
 		private loggerService: LoggerService,
+
+		@Inject(DI.meta)
+		private meta: MiMeta,
 	) {
 		if (meilisearch) {
 			this.meilisearchNoteIndex = meilisearch.index(`${config.meilisearch!.index}---notes`);
@@ -208,13 +220,18 @@ export class SearchService {
 	}
 
 	@bindThis
+	public usesMeilisearch(): boolean {
+		return this.provider === 'meilisearch';
+	}
+
+	@bindThis
 	private async searchNoteByLike(
 		q: string,
 		me: MiUser | null,
 		opts: SearchOpts,
 		pagination: SearchPagination,
 	): Promise<MiNote[]> {
-		const query = this.queryService.makePaginationQuery(this.notesRepository.createQueryBuilder('note'), pagination.sinceId, pagination.untilId, opts.sinceDate, opts.untilDate);
+		const query = this.queryService.makePaginationQuery(this.notesRepository.createQueryBuilder('note'), pagination.sinceId, pagination.untilId);
 
 		if (opts.userId) {
 			query.andWhere('note.userId = :userId', { userId: opts.userId });
@@ -264,17 +281,144 @@ export class SearchService {
 
 		// テキスト検索条件の追加
 		if (this.config.fulltextSearch?.provider === 'sqlPgroonga') {
-			// sqlPgroongaの高度な検索機能を使用
-			let searchQuery = q;
+			// &@~ は検索文字列を Groonga のクエリ構文として解釈するため、
+			// ユーザー入力を素のまま渡すと ( ) " \ などの特殊文字や - による否定が
+			// 演算子として解釈され、意図しない除外や構文崩れでノートがこぼれ落ちる。
+			// また OR キーワードは PGroonga のバージョンに依存する (v2 では ||)。
+			// そこで各検索語をダブルクォートで囲んで字面語として扱い、
+			// AND は Groonga 側 (空白区切り)、OR と否定は SQL 側で結合する。
+			const quoteTerm = (term: string): string => `"${term.replace(/[\\"]/g, '\\$&')}"`;
 
-			// 除外語の処理
-			if (opts.excludeWords && opts.excludeWords.length > 0) {
-				const excludeQuery = opts.excludeWords.map(word => `-${word}`).join(' ');
-				searchQuery = q ? `${q} ${excludeQuery}` : excludeQuery;
+			// advancedSyntax=true のときだけ、語の先頭の + ~ (必須/部分一致) と
+			// 末尾の * (前方一致) を Groonga クエリ構文として透過する。
+			// 素の語は従来どおり引用し、括弧はバランスが取れている場合のみ透過する。
+			const compileTerm = (term: string): string => {
+				if (!opts.advancedSyntax) return quoteTerm(term);
+				const match = term.match(/^([+~]?)(.+?)(\*?)$/);
+				if (match == null) return quoteTerm(term);
+				const [, prefix, core, wildcard] = match;
+				if (core.includes('(') || core.includes(')')) {
+					// バランスの取れた括弧は Groonga のグループ記号として保ち、
+					// 内部の語を空白で分割して個別に引用する (例: +(dog bird) -> +("dog" "bird"))
+					// 開閉の個数一致だけでは ')' が先に来るケース (例: ")(") を弾けないため、
+					// ネスト深度を追跡して不正な括弧は従来どおり引用する
+					let parenDepth = 0;
+					let parenBalanced = true;
+					for (const ch of core) {
+						if (ch === '(') parenDepth++;
+						else if (ch === ')') parenDepth--;
+						if (parenDepth < 0) { parenBalanced = false; break; }
+					}
+					if (!parenBalanced || parenDepth !== 0) return quoteTerm(term);
+					const joiner = opts.searchOperator === 'or' ? ' OR ' : ' ';
+					// 括弧 (グループ記号) はそのまま残し、語だけを引用する。
+					// 括弧の外側 (depth === 0) のテキストは従来どおり引用のみ行う。
+					let grouped = '';
+					let token = '';
+					let depth = 0;
+					const flush = (): void => {
+						if (token === '') return;
+						// グループ内の直前の語と区切りを挟む (例: +("dog" "bird") または OR 時は +("dog" OR "bird"))
+						// 直前が '(' のとき (グループ開始直後) は区切り不要
+						const prev = grouped.slice(-1);
+						if (prev !== '' && prev !== '(') grouped += joiner;
+						grouped += depth > 0 ? token.split(/\s+/).filter(t => t !== '').map(quoteTerm).join(joiner) : quoteTerm(token);
+						token = '';
+					};
+					for (const ch of core) {
+						if (ch === '(') {
+							flush();
+							depth++;
+							grouped += ch;
+						} else if (ch === ')') {
+							flush();
+							depth--;
+							grouped += ch;
+						} else if (/\s/.test(ch) && depth > 0) {
+							flush();
+						} else if (/\s/.test(ch) && depth === 0) {
+							flush();
+							grouped += ch;
+						} else {
+							token += ch;
+						}
+					}
+					flush();
+					return `${prefix}${grouped}${wildcard}`;
+				}
+				return `${prefix}${quoteTerm(core)}${wildcard}`;
+			};
+
+			// バランスの取れた括弧 (例: +(dog bird)) を1トークンとして保つ。
+			// 不平衡な括弧は従来どおり空白で分割する。
+			const regroupBalanced = (raw: string[]): string[] => {
+				if (!opts.advancedSyntax) return raw;
+				const out: string[] = [];
+				let buffer: string[] | null = null;
+				let depth = 0;
+				for (const token of raw) {
+					const open = (token.match(/\(/g) ?? []).length;
+					const close = (token.match(/\)/g) ?? []).length;
+					if (buffer != null) {
+						buffer.push(token);
+						depth += open - close;
+						if (depth === 0) {
+							out.push(buffer.join(' '));
+							buffer = null;
+						}
+						continue;
+					}
+					depth = open - close;
+					if (depth > 0) {
+						buffer = [token];
+					} else {
+						out.push(token);
+					}
+				}
+				// 閉じ括弧が無いまま終わった場合は平衡でないので従来どおり分割
+				if (buffer != null) out.push(...buffer);
+				return out;
+			};
+
+			const parsedTerms = regroupBalanced((opts.searchOperator === 'or'
+				? q.split(' OR ') // notes/search.ts が or 検索時に ' OR ' で連結した区切り
+				: q.split(/\s+/)
+			).map(term => term.trim()).filter(term => term !== ''));
+
+			const excludedTerms = opts.advancedSyntax ? parsedTerms.filter(term => term.startsWith('-') && term.length > 1) : [];
+			const terms = parsedTerms.filter(term => !excludedTerms.includes(term));
+			const excludeWords = [...(opts.excludeWords ?? []), ...excludedTerms.map(term => term.slice(1))];
+
+			if (terms.length > 0) {
+				if (opts.searchOperator === 'or' && terms.length > 1) {
+					// OR検索はSQL側で条件結合し、クエリ構文のORキーワードに依存しない
+					const params: Record<string, string> = {};
+					const conditions = terms.map((term, index) => {
+						params[`pgQuery${index}`] = compileTerm(term);
+						return `note.text &@~ :pgQuery${index}`;
+					});
+					query.andWhere(new Brackets(qb => {
+						qb.where(conditions.join(' OR '));
+					}), params);
+				} else {
+					// AND検索は各語を空白区切りで渡す (Groongaクエリ構文のAND)
+					query.andWhere('note.text &@~ :pgQuery', { pgQuery: terms.map(compileTerm).join(' ') });
+				}
 			}
 
-			if (searchQuery) {
-				query.andWhere('note.text &@~ :q', { q: searchQuery });
+			// 除外語はSQL側でNOTとして適用する。
+			// クエリ構文では否定のみの検索 (-a -b) が成立しないため、
+			// 肯定クエリが空でも除外語だけで検索できるようにする。
+			if (excludeWords.length > 0) {
+				excludeWords.forEach((word, index) => {
+					const trimmed = word.trim();
+					if (trimmed === '') return;
+					query.andWhere(new Brackets(qb => {
+						qb
+							.where('note.text IS NULL')
+							.orWhere(`NOT (note.text &@~ :pgExclude${index})`);
+					}), { [`pgExclude${index}`]: compileTerm(trimmed) });
+				});
 			}
 		} else if (q !== '') {
 			// sqlLikeプロバイダーでの検索処理
@@ -332,6 +476,12 @@ export class SearchService {
 			throw new Error('Meilisearch is not available');
 		}
 
+		// Meilisearch 側の事前除外は後段の SQL フィルタでは取り消せないため、
+		// ワーカー内キャッシュではなく最新のプロフィールを使う。
+		const userProfile = me != null
+			? await this.userProfilesRepository.findOneByOrFail({ userId: me.id })
+			: null;
+
 		const filter: Q = {
 			op: 'and',
 			qs: [],
@@ -365,17 +515,25 @@ export class SearchService {
 				filter.qs.push({ op: '=', k: 'userHost', v: opts.host });
 			}
 		}
-		const res = await this.meilisearchNoteIndex.search(q, {
-			sort: ['createdAt:desc'],
-			matchingStrategy: 'all',
-			attributesToRetrieve: ['id', 'createdAt'],
-			filter: compileQuery(filter),
-			limit: pagination.limit,
-		});
-		if (res.hits.length === 0) {
-			return [];
+		if (userProfile != null) {
+			const hiddenInstances = new Set([
+				...userProfile.mutedInstances,
+				...(userProfile.blockedInstances ?? []),
+			]);
+			for (const host of hiddenInstances) {
+				filter.qs.push({
+					op: 'or',
+					qs: [
+						{ op: '!=', k: 'userHost', v: host },
+						{ op: 'is null', k: 'userHost' },
+					],
+				});
+			}
 		}
-
+		if (me == null) {
+			if (this.meta.ugcVisibilityForVisitor === 'none') return [];
+			if (this.meta.ugcVisibilityForVisitor === 'local') filter.qs.push({ op: 'is null', k: 'userHost' });
+		}
 		const [
 			userIdsWhoMeMuting,
 			userIdsWhoBlockingMe,
@@ -386,24 +544,86 @@ export class SearchService {
 			])
 			: [new Set<string>(), new Set<string>()];
 
-		const query = this.notesRepository.createQueryBuilder('note')
-			.innerJoinAndSelect('note.user', 'user')
-			.leftJoinAndSelect('note.reply', 'reply')
-			.leftJoinAndSelect('note.renote', 'renote')
-			.leftJoinAndSelect('reply.user', 'replyUser')
-			.leftJoinAndSelect('renote.user', 'renoteUser');
+		const fetchVisibleNotes = async (noteIds: MiNote['id'][]): Promise<MiNote[]> => {
+			const query = this.notesRepository.createQueryBuilder('note')
+				.innerJoinAndSelect('note.user', 'user')
+				.leftJoinAndSelect('note.reply', 'reply')
+				.leftJoinAndSelect('note.renote', 'renote')
+				.leftJoinAndSelect('reply.user', 'replyUser')
+				.leftJoinAndSelect('renote.user', 'renoteUser');
 
-		query.where('note.id IN (:...noteIds)', { noteIds: res.hits.map(x => x.id) });
+			query.where('note.id IN (:...noteIds)', { noteIds });
 
-		this.queryService.generateBlockedHostQueryForNote(query);
-		this.queryService.generateSuspendedUserQueryForNote(query);
+			this.queryService.generateBlockedHostQueryForNote(query);
+			this.queryService.generateSuspendedUserQueryForNote(query);
+			if (me) {
+				this.queryService.generateMutedUserQueryForNotes(query, me);
+				this.queryService.generateMutedUserQueryForNotes(query, me, { noteColumn: 'renote' });
+			}
+			// The Meilisearch index carries no per-caller visibility fields, so the
+			// per-caller visibility gate must be applied to the fetch query itself.
+			// This mirrors the sqlLike/sqlPgroonga provider path (generateVisibilityQuery),
+			// and also enforces the anonymous (visitor) visibility rules.
+			this.queryService.generateVisibilityQuery(query, me);
 
-		const notes = (await query.getMany()).filter(note => {
-			if (me && isUserRelated(note, userIdsWhoBlockingMe)) return false;
-			if (me && isUserRelated(note, userIdsWhoMeMuting)) return false;
-			return true;
-		});
+			return (await query.getMany()).filter(note => {
+				if (me && isUserRelated(note, userIdsWhoBlockingMe)) return false;
+				if (me && isUserRelated(note, userIdsWhoMeMuting)) return false;
+				return true;
+			});
+		};
 
-		return notes.sort((a, b) => a.id > b.id ? -1 : 1);
+		// Visibility and user-specific filters are applied after Meilisearch has
+		// selected candidates. Scan until the visible page is filled or the
+		// candidates exposed by Meilisearch are exhausted so hidden notes do not
+		// end pagination before later visible notes.
+		const maxScanCount = 10000; // pagination.maxTotalHits in the index settings
+		const refillBatchLimit = Math.min(100, Math.max(pagination.limit, 50));
+		const notes: MiNote[] = [];
+		const seenNoteIds = new Set<MiNote['id']>();
+		let scannedCount = pagination.scanCursor?.offset ?? 0;
+		let offset = scannedCount;
+		let fetchedInThisCall = false;
+
+		while (scannedCount < maxScanCount && notes.length < pagination.limit) {
+			const remainingScanCount = maxScanCount - scannedCount;
+			const batchLimit = Math.min(fetchedInThisCall ? refillBatchLimit : pagination.limit, remainingScanCount);
+			const res = await this.meilisearchNoteIndex.search(q, {
+				sort: ['createdAt:desc'],
+				matchingStrategy: 'all',
+				attributesToRetrieve: ['id', 'createdAt'],
+				filter: compileQuery(filter),
+				limit: batchLimit,
+				offset,
+			});
+			if (res.hits.length === 0) break;
+
+			fetchedInThisCall = true;
+
+			const visibleNotes = new Map((await fetchVisibleNotes(res.hits.map(x => x.id))).map(note => [note.id, note]));
+			let consumedInBatch = 0;
+			for (const hit of res.hits) {
+				consumedInBatch++;
+				const note = visibleNotes.get(hit.id);
+				if (note != null && !seenNoteIds.has(note.id)) {
+					seenNoteIds.add(note.id);
+					notes.push(note);
+				}
+				if (notes.length >= pagination.limit) break;
+			}
+
+			scannedCount += consumedInBatch;
+			offset += consumedInBatch;
+
+			if (res.hits.length < batchLimit) break;
+		}
+
+		if (pagination.scanCursor != null) {
+			pagination.scanCursor.offset = offset;
+		}
+
+		return notes
+			.sort((a, b) => a.id > b.id ? -1 : 1)
+			.slice(0, pagination.limit);
 	}
 }

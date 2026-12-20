@@ -3,18 +3,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Inject, Injectable } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { Endpoint } from '@/server/api/endpoint-base.js';
-import { QueryService } from '@/core/QueryService.js';
-import type { FollowHistoryRepository } from '@/models/_.js';
-import { DI } from '@/di-symbols.js';
-import { CacheService } from '@/core/CacheService.js';
+import { ApiError } from '@/server/api/error.js';
 import { HistoryService } from '@/core/HistoryService.js';
 
 export const meta = {
 	tags: ['following', 'account'],
 	requireCredential: true,
-	requireRolePolicy: 'canReadFollowHistory',
+	requiredRolePolicy: 'canReadFollowHistory',
 	kind: 'read:following',
 
 	res: {
@@ -53,6 +50,11 @@ export const meta = {
 	},
 
 	errors: {
+		writePermissionRequired: {
+			message: 'write:following permission is required to delete the history.',
+			code: 'WRITE_PERMISSION_REQUIRED',
+			id: '7d2f1c9a-3e8b-4f6a-9c5d-2a1b8e4f6d7c',
+		},
 		invalidType: {
 			message: 'Invalid type.',
 			code: 'INVALID_TYPE',
@@ -99,56 +101,15 @@ export const paramDef = {
 @Injectable()
 export default class extends Endpoint<typeof meta, typeof paramDef> {
 	constructor(
-		@Inject(DI.followHistoryRepository)
-		private followHistoryRepository: FollowHistoryRepository,
-
-		private queryService: QueryService,
-		private cacheService: CacheService,
 		private historyService: HistoryService,
 	) {
-		super(meta, paramDef, async (ps, me) => {
-			if (ps.delete) {
-				await this.cacheService.userFollowingsCache.delete(me.id);
-				const query = this.historyService.createDeleteQuery(
-					this.followHistoryRepository,
-					me.id,
-					['follow', 'unFollow', 'blocked', 'unBlocked'],
-					['wasFollow', 'wasUnFollow', 'wasBlocked', 'wasUnBlocked'],
-				);
-				await query.execute();
-				return [];
+		super(meta, paramDef, async (ps, me, token) => {
+			// 履歴の削除は書き込み操作なので、アプリトークンには write 権限を要求する。
+			// kind は read:following のため、ここで個別にチェックする。
+			if (ps.delete && token != null && !token.permission.includes('write:following')) {
+				throw new ApiError(meta.errors.writePermissionRequired);
 			}
-
-			const query = this.queryService.makePaginationQuery(
-				this.followHistoryRepository.createQueryBuilder('history'),
-				ps.sinceId,
-				ps.untilId,
-			)
-				.leftJoinAndSelect('history.fromUser', 'fromUser')
-				.leftJoinAndSelect('history.toUser', 'toUser');
-
-			switch (ps.type) {
-				case 'follow': this.historyService.applyTypeCondition(query, 'fromUserId', 'follow', me.id); break;
-				case 'unFollow': this.historyService.applyTypeCondition(query, 'fromUserId', 'unFollow', me.id); break;
-				case 'wasFollow': this.historyService.applyTypeCondition(query, 'toUserId', 'wasFollow', me.id); break;
-				case 'wasUnFollow': this.historyService.applyTypeCondition(query, 'toUserId', 'wasUnFollow', me.id); break;
-				case 'blocked': this.historyService.applyTypeCondition(query, 'fromUserId', 'blocked', me.id); break;
-				case 'unBlocked': this.historyService.applyTypeCondition(query, 'fromUserId', 'unBlocked', me.id); break;
-				case 'wasBlocked': this.historyService.applyTypeCondition(query, 'toUserId', 'wasBlocked', me.id); break;
-				case 'wasUnBlocked': this.historyService.applyTypeCondition(query, 'toUserId', 'wasUnBlocked', me.id); break;
-				default: this.historyService.applyDefaultTypeCondition(query, me.id,
-					['follow', 'unFollow', 'blocked', 'unBlocked'],
-					['wasFollow', 'wasUnFollow', 'wasBlocked', 'wasUnBlocked']);
-			}
-
-			await this.historyService.applyBlockedUsersFilter(query, me);
-
-			const histories = await query
-				.orderBy('history.timestamp', 'DESC')
-				.take(ps.limit)
-				.getMany();
-
-			return this.historyService.mapHistories(histories, me);
+			return this.historyService.executeFollowHistoryQuery(ps, me);
 		});
 	}
 }

@@ -4,24 +4,32 @@
  */
 
 import { Inject, Injectable } from '@nestjs/common';
-import bcrypt from 'bcryptjs';
-import { IsNull } from 'typeorm';
-import * as Redis from 'ioredis';
 import { DI } from '@/di-symbols.js';
-import type { RegistrationTicketsRepository, UsedUsernamesRepository, UserPendingsRepository, UserProfilesRepository, UsersRepository, MiRegistrationTicket, MiMeta } from '@/models/_.js';
-import type { Config } from '@/config.js';
 import { CaptchaService } from '@/core/CaptchaService.js';
-import { IdService } from '@/core/IdService.js';
-import { SignupService } from '@/core/SignupService.js';
-import { UserEntityService } from '@/core/entities/UserEntityService.js';
-import { EmailService } from '@/core/EmailService.js';
-import { MiLocalUser } from '@/models/User.js';
 import { FastifyReplyError } from '@/misc/fastify-reply-error.js';
 import { bindThis } from '@/decorators.js';
-import { L_CHARS, secureRndstr } from '@/misc/secure-rndstr.js';
-import { RoleService } from '@/core/RoleService.js';
+import { getIpHash } from '@/misc/get-ip-hash.js';
+import type { Config } from '@/config.js';
+import type { MiMeta } from '@/models/_.js';
+import { SignupUsecaseService } from './signup/SignupUsecaseService.js';
 import { SigninService } from './SigninService.js';
+import { RateLimiterService } from './RateLimiterService.js';
 import type { FastifyRequest, FastifyReply } from 'fastify';
+
+type SignupRequestBody = {
+	username: string;
+	password: string;
+	host?: string;
+	invitationCode?: string;
+	emailAddress?: string;
+	reason?: string;
+	'hcaptcha-response'?: string;
+	'g-recaptcha-response'?: string;
+	'turnstile-response'?: string;
+	'm-captcha-response'?: string;
+	'cap-response'?: string;
+	'testcaptcha-response'?: string;
+};
 
 @Injectable()
 export class SignupApiService {
@@ -29,400 +37,119 @@ export class SignupApiService {
 		@Inject(DI.config)
 		private config: Config,
 
-		@Inject(DI.redis)
-		private redisClient: Redis.Redis,
-
 		@Inject(DI.meta)
 		private meta: MiMeta,
 
-		@Inject(DI.usersRepository)
-		private usersRepository: UsersRepository,
-
-		@Inject(DI.userProfilesRepository)
-		private userProfilesRepository: UserProfilesRepository,
-
-		@Inject(DI.userPendingsRepository)
-		private userPendingsRepository: UserPendingsRepository,
-
-		@Inject(DI.usedUsernamesRepository)
-		private usedUsernamesRepository: UsedUsernamesRepository,
-
-		@Inject(DI.registrationTicketsRepository)
-		private registrationTicketsRepository: RegistrationTicketsRepository,
-
-		private userEntityService: UserEntityService,
-		private idService: IdService,
 		private captchaService: CaptchaService,
-		private signupService: SignupService,
+		private signupUsecaseService: SignupUsecaseService,
 		private signinService: SigninService,
-		private emailService: EmailService,
-		private roleService: RoleService,
+		private rateLimiterService: RateLimiterService,
 	) {
 	}
 
 	@bindThis
 	public async signup(
-		request: FastifyRequest<{
-			Body: {
-				username: string;
-				password: string;
-				host?: string;
-				invitationCode?: string;
-				emailAddress?: string;
-				reason?: string;
-				'hcaptcha-response'?: string;
-				'g-recaptcha-response'?: string;
-				'turnstile-response'?: string;
-				'm-captcha-response'?: string;
-				'testcaptcha-response'?: string;
-			}
-		}>,
+		request: FastifyRequest<{ Body: SignupRequestBody }>,
 		reply: FastifyReply,
 	) {
 		const body = request.body;
 
-		// Verify *Captcha
-		// ただしテスト時はこの機構は障害となるため無効にする
-		if (process.env.NODE_ENV !== 'test') {
-			if (this.meta.enableHcaptcha && this.meta.hcaptchaSecretKey) {
-				await this.captchaService.verifyHcaptcha(this.meta.hcaptchaSecretKey, body['hcaptcha-response']).catch(err => {
-					throw new FastifyReplyError(400, err);
-				});
-			}
+		// 生 Fastify ルートは endpoint-meta の limit を通らないため、
+		// SigninApiService と同じ IP ベースのレート制限を明示的に適用する。
+		if (await this.applyRateLimit('signup', request, reply)) return;
 
-			if (this.meta.enableMcaptcha && this.meta.mcaptchaSecretKey && this.meta.mcaptchaSitekey && this.meta.mcaptchaInstanceUrl) {
-				await this.captchaService.verifyMcaptcha(this.meta.mcaptchaSecretKey, this.meta.mcaptchaSitekey, this.meta.mcaptchaInstanceUrl, body['m-captcha-response']).catch(err => {
-					throw new FastifyReplyError(400, err);
-				});
-			}
+		await this.verifyCaptcha(body);
 
-			if (this.meta.enableRecaptcha && this.meta.recaptchaSecretKey) {
-				await this.captchaService.verifyRecaptcha(this.meta.recaptchaSecretKey, body['g-recaptcha-response']).catch(err => {
-					throw new FastifyReplyError(400, err);
-				});
-			}
-
-			if (this.meta.enableTurnstile && this.meta.turnstileSecretKey) {
-				await this.captchaService.verifyTurnstile(this.meta.turnstileSecretKey, body['turnstile-response']).catch(err => {
-					throw new FastifyReplyError(400, err);
-				});
-			}
-
-			if (this.meta.enableTestcaptcha) {
-				await this.captchaService.verifyTestcaptcha(body['testcaptcha-response']).catch(err => {
-					throw new FastifyReplyError(400, err);
-				});
-			}
+		const result = await this.signupUsecaseService.signup({ ...body, ip: request.ip });
+		if (result.type === 'rejected') {
+			reply.code(result.statusCode);
+			return;
 		}
-
-		const username = body['username'];
-		const password = body['password'];
-		const host: string | null = process.env.NODE_ENV === 'test' ? (body['host'] ?? null) : null;
-		const invitationCode = body['invitationCode'];
-		const reason = body['reason'];
-		const emailAddress = body['emailAddress'];
-
-		let ticket: MiRegistrationTicket | null = null;
-
-		// ticket の取得を emailRequiredForSignup のチェック前に移動
-		if (invitationCode && typeof invitationCode === 'string') {
-			ticket = await this.registrationTicketsRepository.findOneBy({ code: invitationCode });
-		}
-
-		if (this.meta.emailRequiredForSignup) {
-			// skipEmailAuthがtrueでない場合のみ、emailAddressの検証を行う
-			if (!(ticket && ticket.skipEmailAuth)) {
-				if (emailAddress == null || typeof emailAddress !== 'string') {
-					reply.code(400);
-					return;
-				}
-
-				const res = await this.emailService.validateEmailForAccount(emailAddress);
-				if (!res.available) {
-					reply.code(400);
-					return;
-				}
-			}
-
-			// skipEmailAuthがtrueでない場合のみ、emailAddressが必須
-			if (!(ticket && ticket.skipEmailAuth)) {
-				if (!emailAddress) {
-					throw new FastifyReplyError(400, 'EMAIL_NOT_PROVIDED');
-				}
-			}
-		}
-
-		if (this.meta.approvalRequiredForSignup) {
-			if (reason == null || typeof reason !== 'string') {
-				reply.code(400);
-				return;
-			}
-		}
-
-		if (invitationCode && typeof invitationCode === 'string') {
-			ticket = await this.registrationTicketsRepository.findOneBy({ code: invitationCode });
-
-			if (ticket != null) {
-				if (ticket.usedById != null) {
-					reply.code(400);
-					return;
-				}
-				if (ticket.expiresAt && ticket.expiresAt < new Date()) {
-					reply.code(400);
-					return;
-				}
-			}
-		}
-
-		// テスト時はこの機構は障害となるため無効にする
-		if (process.env.NODE_ENV !== 'test' && this.meta.disableRegistration) {
-			if (invitationCode == null || typeof invitationCode !== 'string') {
-				reply.code(400);
-				return;
-			}
-
-			ticket = await this.registrationTicketsRepository.findOneBy({
-				code: invitationCode,
-			});
-
-			if (ticket == null || ticket.usedById != null) {
-				reply.code(400);
-				return;
-			}
-
-			if (ticket.expiresAt && ticket.expiresAt < new Date()) {
-				reply.code(400);
-				return;
-			}
-
-			// メアド認証が有効の場合
-			if (this.meta.emailRequiredForSignup ) {
-				// メアド認証済みならエラー
-				if (ticket.usedBy) {
-					reply.code(400);
-					return;
-				}
-
-				// 認証しておらず、メール送信から30分以内ならエラー
-				if (ticket.usedAt && ticket.usedAt.getTime() + (1000 * 60 * 30) > Date.now()) {
-					reply.code(400);
-					return;
-				}
-			} else if (ticket.usedAt) {
-				reply.code(400);
-				return;
-			}
-			// 登録停止と登録インターバル制限の両方が有効の場合は、登録停止のほうを優先する
-		} else if (this.meta.secondsPerSignup > 0) {
-			let usingInvitationCode = false;
-
-			if (invitationCode && typeof invitationCode === 'string') {
-				ticket = await this.registrationTicketsRepository.findOneBy({
-					code: invitationCode,
-				});
-
-				if (ticket && ticket.usedBy == null && (!ticket.expiresAt || ticket.expiresAt > new Date()) && (!ticket.usedAt || ticket.usedAt.getTime() + (1000 * 60 * 30) < Date.now())) {
-					usingInvitationCode = true;
-				}
-			}
-
-			const lastSignup = await this.redisClient.get('signup:lastSignupAt'); // ISO8601
-			if (lastSignup && !usingInvitationCode) {
-				const lastSignupAt = new Date(lastSignup);
-				const now = new Date();
-				const diff = now.getTime() - lastSignupAt.getTime();
-				if (diff < this.meta.secondsPerSignup * 1000) {
-					throw new FastifyReplyError(429, 'SIGNUP_RATE_LIMIT_EXCEEDED');
-				}
-			}
-		}
-
-		if (this.meta.emailRequiredForSignup && !(ticket && ticket.skipEmailAuth)) {
-			if (!emailAddress) {
-				throw new FastifyReplyError(400, 'EMAIL_NOT_PROVIDED');
-			}
-			if (await this.usersRepository.exists({ where: { usernameLower: username.toLowerCase(), host: IsNull() } })) {
-				throw new FastifyReplyError(400, 'DUPLICATED_USERNAME');
-			}
-
-			// Check deleted username duplication
-			if (await this.usedUsernamesRepository.exists({ where: { username: username.toLowerCase() } })) {
-				throw new FastifyReplyError(400, 'USED_USERNAME');
-			}
-
-			const isPreserved = this.meta.preservedUsernames.map(x => x.toLowerCase()).includes(username.toLowerCase());
-			if (isPreserved) {
-				throw new FastifyReplyError(400, 'DENIED_USERNAME');
-			}
-
-			const code = secureRndstr(16, { chars: L_CHARS });
-
-			// Generate hash of password
-			const salt = await bcrypt.genSalt(8);
-			const hash = await bcrypt.hash(password, salt);
-
-			const pendingUser = await this.userPendingsRepository.insertOne({
-				id: this.idService.gen(),
-				code,
-				email: emailAddress,
-				username: username,
-				password: hash,
-				reason: reason,
-			});
-
-			const link = `${this.config.url}/signup-complete/${code}`;
-
-			this.emailService.sendEmail(emailAddress, 'Signup',
-				`To complete signup, please click this link:<br><a href="${link}">${link}</a>`,
-				`To complete signup, please click this link: ${link}`);
-
-			if (ticket) {
-				await this.registrationTicketsRepository.update(ticket.id, {
-					usedAt: new Date(),
-					pendingUserId: pendingUser.id,
-				});
-			}
-
+		if (result.type === 'emailVerificationPending' || result.type === 'approvalPending') {
 			reply.code(204);
 			return;
-		} else if (this.meta.approvalRequiredForSignup && (ticket == null || ticket.skipApproval === false)) {
-			const { account } = await this.signupService.signup({
-				username, password, host, reason,
-			});
-				// 承認待ちフロー
-			if (emailAddress) {
-				this.emailService.sendEmail(emailAddress, 'Approval pending',
-					'Your account is now pending approval.<br>You will get notified when you have been accepted.',
-					'Your account is now pending approval. You will get notified when you have been accepted.');
-			}
-
-			// if (ticket) {
-			// 	await this.registrationTicketsRepository.update(ticket.id, {
-			// 		usedAt: new Date(),
-			// 		usedBy: account,
-			// 		usedById: account.id,
-			// 	});
-			// }
-
-			const administrators = await this.roleService.getAdministrators();
-
-			for (const administrator of administrators) {
-				const profile = await this.userProfilesRepository.findOneBy({ userId: administrator.id });
-
-				if (profile?.email) {
-					this.emailService.sendEmail(profile.email, 'New user awaiting approval',
-						`A new user called ${account.username} is awaiting approval with the following reason: "${reason}"`,
-						`A new user called ${account.username} is awaiting approval with the following reason: "${reason}"`);
-				}
-			}
-
-			this.redisClient.set('signup:lastSignupAt', new Date().toISOString());
-
-			reply.code(204);
-			return;
-		} else {
-			try {
-				// ticket があれば承認待ちをスキップ
-				const { account, secret } = await this.signupService.signup({
-					username,
-					password,
-					host,
-					reason,
-					approved: (ticket != null && ticket.skipApproval) || !this.meta.approvalRequiredForSignup,
-				});
-
-				const res = await this.userEntityService.pack(account, account, {
-					schema: 'MeDetailed',
-					includeSecrets: true,
-				});
-
-				if (ticket) {
-					await this.registrationTicketsRepository.update(ticket.id, {
-						usedAt: new Date(),
-						usedBy: account,
-						usedById: account.id,
-					});
-				}
-
-				this.redisClient.set('signup:lastSignupAt', new Date().toISOString());
-
-				return {
-					...res,
-					token: secret,
-				};
-			} catch (err) {
-				throw new FastifyReplyError(400, typeof err === 'string' ? err : (err as Error).toString());
-			}
 		}
+		return result.body;
 	}
 
 	@bindThis
 	public async signupPending(request: FastifyRequest<{ Body: { code: string; } }>, reply: FastifyReply) {
 		const body = request.body;
 
-		const code = body['code'];
+		// signup と同様に、生ルートは endpoint-meta の limit を通らないため
+		// IP ベースのレート制限を明示的に適用する
+		if (await this.applyRateLimit('signupPending', request, reply)) return;
+
+		const code = body?.['code'];
+
+		if (typeof code !== 'string') {
+			reply.code(400);
+			return;
+		}
 
 		try {
-			const pendingUser = await this.userPendingsRepository.findOneByOrFail({ code });
-
-			if (this.idService.parse(pendingUser.id).date.getTime() + (1000 * 60 * 30) < Date.now()) {
-				throw new FastifyReplyError(400, 'EXPIRED');
-			}
-
-			const { account } = await this.signupService.signup({
-				username: pendingUser.username,
-				passwordHash: pendingUser.password,
-				reason: pendingUser.reason,
+			const result = await this.signupUsecaseService.completePendingSignup(code, {
+				ip: request.ip,
 			});
-
-			this.userPendingsRepository.delete({
-				id: pendingUser.id,
-			});
-
-			const profile = await this.userProfilesRepository.findOneByOrFail({ userId: account.id });
-
-			await this.userProfilesRepository.update({ userId: profile.userId }, {
-				email: pendingUser.email,
-				emailVerified: true,
-				emailVerifyCode: null,
-			});
-
-			const ticket = await this.registrationTicketsRepository.findOneBy({ pendingUserId: pendingUser.id });
-			if (ticket) {
-				await this.registrationTicketsRepository.update(ticket.id, {
-					usedBy: account,
-					usedById: account.id,
-					pendingUserId: null,
-				});
-			}
-
-			if (this.meta.approvalRequiredForSignup && (ticket == null || ticket.skipApproval === false)) {
-				if (pendingUser.email) {
-					this.emailService.sendEmail(pendingUser.email, 'Approval pending',
-						'Your account is now pending approval. You will get notified when you have been accepted.',
-						'Your account is now pending approval. You will get notified when you have been accepted.');
-				}
-
-				const administrators = await this.roleService.getAdministrators();
-
-				for (const administrator of administrators) {
-					const profile = await this.userProfilesRepository.findOneBy({ userId: administrator.id });
-
-					if (profile?.email) {
-						this.emailService.sendEmail(profile.email, 'New user awaiting approval',
-							`A new user called ${pendingUser.username} is awaiting approval with the following reason: "${pendingUser.reason}"`,
-							`A new user called ${pendingUser.username} is awaiting approval with the following reason: "${pendingUser.reason}"`);
-					}
-				}
-
+			if (result.type === 'approvalPending') {
 				return { pendingApproval: true };
-			} else {
-				await this.usersRepository.update({ id: account.id }, { approved: true });
 			}
 
-			return this.signinService.signin(request, reply, account as MiLocalUser);
+			return await this.signinService.signin(request, reply, result.account, { learnOnly: true });
 		} catch (err) {
+			if (err instanceof FastifyReplyError) throw err;
 			throw new FastifyReplyError(400, typeof err === 'string' ? err : (err as Error).toString());
+		}
+	}
+
+	private async applyRateLimit(key: 'signup' | 'signupPending', request: FastifyRequest, reply: FastifyReply): Promise<boolean> {
+		if (!this.config.enableIpRateLimit) return false;
+
+		const rateLimit = await this.rateLimiterService.limit({ key, duration: 60 * 60 * 1000, max: 10, minInterval: 1000 }, getIpHash(request.ip));
+		if (rateLimit == null) return false;
+
+		reply.code(429);
+		return true;
+	}
+
+	private async verifyCaptcha(body: SignupRequestBody): Promise<void> {
+		// ただしテスト時はこの機構は障害となるため無効にする
+		if (process.env.NODE_ENV === 'test') return;
+
+		if (this.meta.enableHcaptcha && this.meta.hcaptchaSecretKey) {
+			await this.captchaService.verifyHcaptcha(this.meta.hcaptchaSecretKey, body['hcaptcha-response']).catch(err => {
+				throw new FastifyReplyError(400, err);
+			});
+		}
+
+		if (this.meta.enableMcaptcha && this.meta.mcaptchaSecretKey && this.meta.mcaptchaSitekey && this.meta.mcaptchaInstanceUrl) {
+			await this.captchaService.verifyMcaptcha(this.meta.mcaptchaSecretKey, this.meta.mcaptchaSitekey, this.meta.mcaptchaInstanceUrl, body['m-captcha-response']).catch(err => {
+				throw new FastifyReplyError(400, err);
+			});
+		}
+
+		if (this.meta.enableRecaptcha && this.meta.recaptchaSecretKey) {
+			await this.captchaService.verifyRecaptcha(this.meta.recaptchaSecretKey, body['g-recaptcha-response']).catch(err => {
+				throw new FastifyReplyError(400, err);
+			});
+		}
+
+		if (this.meta.enableTurnstile && this.meta.turnstileSecretKey) {
+			await this.captchaService.verifyTurnstile(this.meta.turnstileSecretKey, body['turnstile-response']).catch(err => {
+				throw new FastifyReplyError(400, err);
+			});
+		}
+
+		if (this.meta.enableCap && this.meta.capSecretKey && this.meta.capSiteKey && this.meta.capInstanceUrl) {
+			await this.captchaService.verifyCap(this.meta.capSecretKey, this.meta.capSiteKey, this.meta.capInstanceUrl, body['cap-response']).catch(err => {
+				throw new FastifyReplyError(400, err);
+			});
+		}
+
+		if (this.meta.enableTestcaptcha) {
+			await this.captchaService.verifyTestcaptcha(body['testcaptcha-response']).catch(err => {
+				throw new FastifyReplyError(400, err);
+			});
 		}
 	}
 }

@@ -11,6 +11,8 @@ import {
 	MiAccessToken,
 	MiAd,
 	MiLlmModerationQueue,
+	MiLlmUsageDaily,
+	MiLlmJob,
 	MiAnnouncement,
 	MiAnnouncementRole,
 	MiAnnouncementRead,
@@ -45,6 +47,7 @@ import {
 	MiMultipartUpload,
 	MiMuting,
 	MiNote,
+	MiNotificationRecord,
 	MiNoteFavorite,
 	MiNoteReaction,
 	MiNoteThreadMuting,
@@ -75,6 +78,8 @@ import {
 	MiUsedUsername,
 	MiUser,
 	MiUserIp,
+	MiUserLoginContext,
+	MiSignupIpLog,
 	MiUserKeypair,
 	MiUserList,
 	MiUserListFavorite,
@@ -156,6 +161,12 @@ const $noteReactionsRepository: Provider = {
 	inject: [DI.db],
 };
 
+const $notificationRecordsRepository: Provider = {
+	provide: DI.notificationRecordsRepository,
+	useFactory: (db: DataSource) => db.getRepository(MiNotificationRecord).extend(miRepository as MiRepository<MiNotificationRecord>),
+	inject: [DI.db],
+};
+
 const $noteDraftsRepository: Provider = {
 	provide: DI.noteDraftsRepository,
 	useFactory: (db: DataSource) => db.getRepository(MiNoteDraft).extend(miRepository as MiRepository<MiNoteDraft>),
@@ -225,6 +236,18 @@ const $userListMembershipsRepository: Provider = {
 const $userNotePiningsRepository: Provider = {
 	provide: DI.userNotePiningsRepository,
 	useFactory: (db: DataSource) => db.getRepository(MiUserNotePining).extend(miRepository as MiRepository<MiUserNotePining>),
+	inject: [DI.db],
+};
+
+const $userLoginContextsRepository: Provider = {
+	provide: DI.userLoginContextsRepository,
+	useFactory: (db: DataSource) => db.getRepository(MiUserLoginContext).extend(miRepository as MiRepository<MiUserLoginContext>),
+	inject: [DI.db],
+};
+
+const $signupIpLogsRepository: Provider = {
+	provide: DI.signupIpLogsRepository,
+	useFactory: (db: DataSource) => db.getRepository(MiSignupIpLog).extend(miRepository as MiRepository<MiSignupIpLog>),
 	inject: [DI.db],
 };
 
@@ -357,6 +380,18 @@ const $abuseReportNotificationRecipientRepository: Provider = {
 const $llmModerationQueueRepository: Provider = {
 	provide: DI.llmModerationQueueRepository,
 	useFactory: (db: DataSource) => db.getRepository(MiLlmModerationQueue).extend(miRepository as MiRepository<MiLlmModerationQueue>),
+	inject: [DI.db],
+};
+
+const $llmUsageDailyRepository: Provider = {
+	provide: DI.llmUsageDailyRepository,
+	useFactory: (db: DataSource) => db.getRepository(MiLlmUsageDaily).extend(miRepository as MiRepository<MiLlmUsageDaily>),
+	inject: [DI.db],
+};
+
+const $llmJobsRepository: Provider = {
+	provide: DI.llmJobsRepository,
+	useFactory: (db: DataSource) => db.getRepository(MiLlmJob).extend(miRepository as MiRepository<MiLlmJob>),
 	inject: [DI.db],
 };
 
@@ -605,6 +640,7 @@ const $contactFormsRepository: Provider = {
 	providers: [
 		$usersRepository,
 		$notesRepository,
+		$notificationRecordsRepository,
 		$announcementsRepository,
 		$announcementsRolesRepository,
 		$announcementReadsRepository,
@@ -626,6 +662,8 @@ const $contactFormsRepository: Provider = {
 		$userListMembershipsRepository,
 		$userNotePiningsRepository,
 		$userIpsRepository,
+		$userLoginContextsRepository,
+		$signupIpLogsRepository,
 		$usedUsernamesRepository,
 		$followingsRepository,
 		$followRequestsRepository,
@@ -647,6 +685,8 @@ const $contactFormsRepository: Provider = {
 		$abuseUserReportsRepository,
 		$abuseReportNotificationRecipientRepository,
 		$llmModerationQueueRepository,
+		$llmUsageDailyRepository,
+		$llmJobsRepository,
 		$registrationTicketsRepository,
 		$authSessionsRepository,
 		$accessTokensRepository,
@@ -691,6 +731,7 @@ const $contactFormsRepository: Provider = {
 	exports: [
 		$usersRepository,
 		$notesRepository,
+		$notificationRecordsRepository,
 		$announcementsRepository,
 		$announcementsRolesRepository,
 		$announcementReadsRepository,
@@ -712,6 +753,8 @@ const $contactFormsRepository: Provider = {
 		$userListMembershipsRepository,
 		$userNotePiningsRepository,
 		$userIpsRepository,
+		$userLoginContextsRepository,
+		$signupIpLogsRepository,
 		$usedUsernamesRepository,
 		$followingsRepository,
 		$followRequestsRepository,
@@ -733,6 +776,8 @@ const $contactFormsRepository: Provider = {
 		$abuseUserReportsRepository,
 		$abuseReportNotificationRecipientRepository,
 		$llmModerationQueueRepository,
+		$llmUsageDailyRepository,
+		$llmJobsRepository,
 		$registrationTicketsRepository,
 		$authSessionsRepository,
 		$accessTokensRepository,

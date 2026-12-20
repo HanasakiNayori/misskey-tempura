@@ -7,7 +7,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 <PageWithHeader v-model:tab="tab" :tabs="headerTabs" :actions="headerActions" :swipable="true">
 	<div v-if="user">
 		<template v-if="hasTabAccess(tab)">
-			<XHome v-if="tab === 'home'" :user="user" :disableNotes="false" @showMoreFiles="() => { tab = 'files'; }"/>
+			<XHome v-if="tab === 'home'" :user="user" :disableNotes="false" :refreshUser="refreshUser" @showMoreFiles="() => { tab = 'files'; }"/>
 			<XNotes v-else-if="tab === 'notes'" :user="user"/>
 			<XFiles v-else-if="tab === 'files'" :user="user"/>
 			<XActivity v-else-if="tab === 'activity'" :user="user"/>
@@ -30,6 +30,12 @@ SPDX-License-Identifier: AGPL-3.0-only
 	<div v-else-if="userstatus">
 		<MkUserNotFound v-if="userstatus === 'notfound'"/>
 		<MkUserSuspended v-else-if="userstatus === 'suspended'"/>
+		<div v-else-if="userstatus === 'instanceBlocked'" class="instanceBlocked">
+			<i class="ti ti-ban"></i>
+			<div class="title">{{ i18n.ts._instanceBlock.blockedUserTitle }}</div>
+			<p>{{ i18n.ts._instanceBlock.blockedUserDescription }}</p>
+			<MkA to="/settings/mute-block" class="_link">{{ i18n.ts.configure }}</MkA>
+		</div>
 	</div>
 	<MkLoading v-else/>
 </PageWithHeader>
@@ -38,7 +44,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 <script lang="ts" setup>
 import { defineAsyncComponent, computed, watch, ref } from 'vue';
 import * as Misskey from 'misskey-js';
-import { acct as getAcct } from '@/filters/user.js';
+import { acct as getAcct } from '@@/js/user.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { definePage } from '@/page.js';
 import { i18n } from '@/i18n.js';
@@ -78,10 +84,34 @@ const error = ref<null | any>(null);
 const userstatus = ref<null | any>(null);
 const showContent = ref(true);
 
+function normalizeInstanceHost(host: string): string {
+	const normalized = host.trim().toLowerCase().replace(/\.$/, '');
+	try {
+		return new URL(`https://${normalized}`).host;
+	} catch {
+		return normalized;
+	}
+}
+
+function isBlockedInstance(host: string | null): boolean {
+	if (!$i || host == null) return false;
+	return ($i.blockedInstances ?? []).includes(normalizeInstanceHost(host));
+}
+
+// 初回読込時専用（使える場合はサーバーコンテキストから取得する）
 function fetchUser(): void {
 	if (props.acct == null) return;
 
 	const { username, host } = Misskey.acct.parse(props.acct);
+
+	userstatus.value = null;
+	error.value = null;
+
+	if (isBlockedInstance(host)) {
+		user.value = null;
+		userstatus.value = 'instanceBlocked';
+		return;
+	}
 
 	if (CTX_USER && CTX_USER.username === username && CTX_USER.host === host) {
 		user.value = CTX_USER;
@@ -99,6 +129,8 @@ function fetchUser(): void {
 			userstatus.value = 'notfound';
 		} else if (err.id && err.id === 'c1e1b0d6-2b7c-4c1d-9f1d-2d3d6e8d7e7f') { // User suspended
 			userstatus.value = 'suspended';
+		} else if (err.code === 'INSTANCE_BLOCKED_BY_USER' || err.id === '917d8b38-51fa-4f69-ae66-6a74f1eb685e') {
+			userstatus.value = 'instanceBlocked';
 		} else {
 			error.value = err;
 		}
@@ -153,6 +185,14 @@ const hasTabAccess = (tabName: string): boolean => {
 watch(tab, (newTab) => {
 	showContent.value = hasTabAccess(newTab);
 });
+
+// 再読込時専用（強制fetch）
+async function refreshUser(): Promise<void> {
+	if (props.acct == null) return;
+
+	const { username, host } = Misskey.acct.parse(props.acct);
+	user.value = await misskeyApi('users/show', { username, host });
+}
 
 const headerActions = computed(() => []);
 
@@ -271,6 +311,26 @@ definePage(() => ({
 	> i {
 		font-size: 24px;
 		margin-bottom: 8px;
+	}
+}
+
+.instanceBlocked {
+	text-align: center;
+	padding: 48px 32px;
+
+	> i {
+		font-size: 32px;
+		color: var(--error);
+	}
+
+	> .title {
+		margin-top: 12px;
+		font-weight: bold;
+	}
+
+	> p {
+		margin: 12px 0;
+		opacity: 0.8;
 	}
 }
 </style>

@@ -14,6 +14,8 @@ import { bindThis } from '@/decorators.js';
 import { MiAbuseUserReport } from '@/models/AbuseUserReport.js';
 import { MiAbuseReportNotificationRecipient } from '@/models/AbuseReportNotificationRecipient.js';
 import { MiLlmModerationQueue } from '@/models/LlmModerationQueue.js';
+import { MiLlmUsageDaily } from '@/models/LlmUsageDaily.js';
+import { MiLlmJob } from '@/models/LlmJob.js';
 import { MiAccessToken } from '@/models/AccessToken.js';
 import { MiAd } from '@/models/Ad.js';
 import { MiAnnouncement } from '@/models/Announcement.js';
@@ -47,6 +49,8 @@ import { MiRenoteMuting } from '@/models/RenoteMuting.js';
 import { MiQuoteMuting } from '@/models/QuoteMuting.js';
 import { MiAvatarDecorationMuting } from '@/models/AvatarDecorationMuting.js';
 import { MiNote } from '@/models/Note.js';
+import { MiNotificationRecord } from '@/models/NotificationRecord.js';
+import { MiNotificationFlush } from '@/models/NotificationFlush.js';
 import { MiNoteFavorite } from '@/models/NoteFavorite.js';
 import { MiNoteReaction } from '@/models/NoteReaction.js';
 import { MiNoteThreadMuting } from '@/models/NoteThreadMuting.js';
@@ -66,6 +70,8 @@ import { MiSwSubscription } from '@/models/SwSubscription.js';
 import { MiUsedUsername } from '@/models/UsedUsername.js';
 import { MiUser } from '@/models/User.js';
 import { MiUserIp } from '@/models/UserIp.js';
+import { MiUserLoginContext } from '@/models/UserLoginContext.js';
+import { MiSignupIpLog } from '@/models/SignupIpLog.js';
 import { MiUserKeypair } from '@/models/UserKeypair.js';
 import { MiUserList } from '@/models/UserList.js';
 import { MiUserListFavorite } from '@/models/UserListFavorite.js';
@@ -215,6 +221,8 @@ export const entities = [
 	MiAvatarDecorationMuting,
 	MiBlocking,
 	MiNote,
+	MiNotificationRecord,
+	MiNotificationFlush,
 	MiNoteFavorite,
 	MiNoteReaction,
 	MiNoteThreadMuting,
@@ -234,6 +242,8 @@ export const entities = [
 	MiAbuseUserReport,
 	MiAbuseReportNotificationRecipient,
 	MiLlmModerationQueue,
+	MiLlmUsageDaily,
+	MiLlmJob,
 	MiRegistrationTicket,
 	MiSignin,
 	MiModerationLog,
@@ -255,6 +265,8 @@ export const entities = [
 	MiWebhook,
 	MiSystemWebhook,
 	MiUserIp,
+	MiUserLoginContext,
+	MiSignupIpLog,
 	MiRetentionAggregation,
 	MiRole,
 	MiRoleAssignment,
@@ -314,12 +326,8 @@ export function createPostgresDataSource(config: Config) {
 		cache: !config.db.disableCache && process.env.NODE_ENV !== 'test' ? { // dbをcloseしても何故かredisのコネクションが内部的に残り続けるようで、テストの際に支障が出るため無効にする(キャッシュも含めてテストしたいため本当は有効にしたいが...)
 			type: 'ioredis',
 			options: {
-				host: config.redis.host,
-				port: config.redis.port,
-				family: config.redis.family ?? 0,
-				password: config.redis.pass,
+				...config.redis,
 				keyPrefix: `${config.redis.prefix}:query:`,
-				db: config.redis.db ?? 0,
 			},
 		} : false,
 		logging: log,

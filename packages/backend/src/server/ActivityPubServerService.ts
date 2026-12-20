@@ -10,7 +10,7 @@ import fastifyAccepts from '@fastify/accepts';
 import httpSignature from '@peertube/http-signature';
 import { In, IsNull, LessThan, Not } from 'typeorm';
 import accepts from 'accepts';
-import vary from 'vary';
+import { vary } from 'vary';
 import secureJson from 'secure-json-parse';
 import { DI } from '@/di-symbols.js';
 import type { FollowingsRepository, NotesRepository, EmojisRepository, NoteReactionsRepository, UserProfilesRepository, UserNotePiningsRepository, UsersRepository, FollowRequestsRepository, MiMeta } from '@/models/_.js';
@@ -24,6 +24,8 @@ import type { MiFollowing } from '@/models/Following.js';
 import { countIf } from '@/misc/prelude/array.js';
 import type { MiNote } from '@/models/Note.js';
 import { QueryService } from '@/core/QueryService.js';
+import { isNoteVisibleToAnonymousVisitor } from '@/misc/visitor-note-visibility.js';
+import { IdService } from '@/core/IdService.js';
 import { UtilityService } from '@/core/UtilityService.js';
 import { UserEntityService } from '@/core/entities/UserEntityService.js';
 import { ActivityPubAccessControlService } from '@/core/ActivityPubAccessControlService.js';
@@ -76,6 +78,7 @@ export class ActivityPubServerService {
 		private apRendererService: ApRendererService,
 		private queueService: QueueService,
 		private userKeypairService: UserKeypairService,
+		private idService: IdService,
 		private queryService: QueryService,
 		private fanoutTimelineEndpointService: FanoutTimelineEndpointService,
 		private activityPubAccessControlService: ActivityPubAccessControlService,
@@ -91,6 +94,37 @@ export class ActivityPubServerService {
 		} else {
 			reply.type(ACTIVITY_JSON);
 		}
+	}
+
+	/**
+	 * HTTP 署名を検証できない取得(匿名アクセス)に、ローカルユーザーの非公開設定を反映する。
+	 * 拒否した場合は true を返す (404 送信済み)。
+	 *
+	 * 分類: 署名が無い・署名が不正な取得は「匿名」に分類する。署名者の鍵をまだ知らない
+	 * 場合は、インスタンス登録済みのホストに限りアカウントを取りに行って検証する
+	 * (requireSignedApFetch 時の checkAccess と同じ方針)。未登録ホストの署名者は
+	 * fail-closed で匿名に分類する (allowUnregisteredApSignerVerification が有効な
+	 * サーバーでは取得して検証する)。
+	 *
+	 * 匿名にも公開できるノートは署名の検証自体を行わない。検証のための外向きの取得を
+	 * 「匿名には見せられないノートへの取得」に限定し、通常の公開ノートの取得が新たな
+	 * 外向きの取得を誘発しないようにするため。
+	 */
+	@bindThis
+	private async denyAnonymousNoteAccess(note: MiNote, request: FastifyRequest, reply: FastifyReply): Promise<boolean> {
+		const noteUser = await this.usersRepository.findOneBy({ id: note.userId });
+		const noteProfile = await this.userProfilesRepository.findOneBy({ userId: note.userId });
+		if (noteUser != null && isNoteVisibleToAnonymousVisitor({
+			note: { visibility: note.visibility, localOnly: note.localOnly, createdAt: this.idService.parse(note.id).date },
+			author: noteUser,
+			profile: noteProfile,
+			ugcVisibilityForVisitor: this.meta.ugcVisibilityForVisitor,
+		})) return false;
+
+		if (await this.activityPubAccessControlService.isVerifiedRequester(request)) return false;
+
+		reply.code(404);
+		return true;
 	}
 
 	/**
@@ -416,6 +450,24 @@ export class ActivityPubServerService {
 			return;
 		}
 
+		const userProfile = await this.userProfilesRepository.findOneBy({ userId: user.id });
+		if (userProfile == null) {
+			reply.code(404);
+			return;
+		}
+
+		const restrictedFromAnonymous = user.requireSigninToViewContents ||
+			this.meta.ugcVisibilityForVisitor === 'none' ||
+			(this.meta.ugcVisibilityForVisitor === 'local' && user.host != null);
+		if (restrictedFromAnonymous && !(await this.activityPubAccessControlService.isVerifiedRequester(request))) {
+			reply.code(404);
+			return;
+		}
+		const mayHideNotesFromAnonymous = userProfile.hidePublicNotes || userProfile.hideHomeNotes ||
+			user.makeNotesHiddenBefore != null || user.makeNotesFollowersOnlyBefore != null;
+		const filterAsAnonymous = mayHideNotesFromAnonymous &&
+			!(await this.activityPubAccessControlService.isVerifiedRequester(request));
+
 		const pinings = await this.userNotePiningsRepository.find({
 			where: { userId: user.id },
 			order: { id: 'DESC' },
@@ -423,7 +475,14 @@ export class ActivityPubServerService {
 
 		const pinnedNotes = (await Promise.all(pinings.map(pining =>
 			this.notesRepository.findOneByOrFail({ id: pining.noteId }))))
-			.filter(note => !note.localOnly && ['public', 'home'].includes(note.visibility));
+			// 配送先を指定したノートは相手ごとに見せるかが変わるので、誰でも取れる featured には載せない
+			.filter(note => !note.localOnly && ['public', 'home'].includes(note.visibility) && note.deliveryTargets?.hosts == null)
+			.filter(note => !filterAsAnonymous || isNoteVisibleToAnonymousVisitor({
+				note: { visibility: note.visibility, localOnly: note.localOnly, createdAt: this.idService.parse(note.id).date },
+				author: user,
+				profile: userProfile,
+				ugcVisibilityForVisitor: this.meta.ugcVisibilityForVisitor,
+			}));
 
 		const renderedNotes = await Promise.all(pinnedNotes.map(note => this.apRendererService.renderNote(note)));
 
@@ -495,6 +554,22 @@ export class ActivityPubServerService {
 			return;
 		}
 
+		// HTTP 署名を検証できない取得は匿名アクセスとして扱い、ローカルユーザーの非公開設定を反映する。
+		// 署名の検証は「匿名には見せられないものがある場合」にだけ行う
+		// (検証のための外向きの取得を通常の公開取得から誘発しないため)
+		const restrictedFromAnonymous = user.requireSigninToViewContents ||
+			this.meta.ugcVisibilityForVisitor === 'none' ||
+			(this.meta.ugcVisibilityForVisitor === 'local' && user.host != null);
+		if (restrictedFromAnonymous && !(await this.activityPubAccessControlService.isVerifiedRequester(request))) {
+			reply.code(404);
+			return;
+		}
+		// ノート単位の非公開設定が一切無いなら、ノートの絞り込みのための検証も不要
+		const mayHideNotesFromAnonymous = userProfile.hidePublicNotes || userProfile.hideHomeNotes ||
+			user.makeNotesHiddenBefore != null || user.makeNotesFollowersOnlyBefore != null;
+		const filterAsAnonymous = mayHideNotesFromAnonymous &&
+			!(await this.activityPubAccessControlService.isVerifiedRequester(request));
+
 		const limit = 20;
 		const partOf = `${this.config.url}/users/${userId}/outbox`;
 
@@ -505,7 +580,26 @@ export class ActivityPubServerService {
 
 			const noteFilter = (note: MiNote) => {
 				if (note.localOnly) return false;
-				return (visibilitiesToShow as (MiNote['visibility'])[]).includes(note.visibility);
+				// 配送先を指定したノートは相手ごとに見せるかが変わるので載せない (getUserNotesFromDb と同じ)
+				if (note.deliveryTargets?.hosts != null) return false;
+				if (!(visibilitiesToShow as (MiNote['visibility'])[]).includes(note.visibility)) return false;
+				if (filterAsAnonymous && !isNoteVisibleToAnonymousVisitor({
+					note: { visibility: note.visibility, localOnly: note.localOnly, createdAt: this.idService.parse(note.id).date },
+					author: user,
+					profile: userProfile,
+					ugcVisibilityForVisitor: this.meta.ugcVisibilityForVisitor,
+				})) return false;
+				return true;
+			};
+
+			const getVisibleUserNotesFromDb = async (untilId: string | null, sinceId: string | null, limit: number) => {
+				return (await this.getUserNotesFromDb({
+					untilId,
+					sinceId,
+					limit,
+					userId: user.id,
+					visibilities: visibilitiesToShow,
+				})).filter(noteFilter);
 			};
 
 			const notes = this.meta.enableFanoutTimeline ? await this.fanoutTimelineEndpointService.getMiNotes({
@@ -522,22 +616,8 @@ export class ActivityPubServerService {
 				ignoreAuthorFromMute: true,
 				excludePureRenotes: false,
 				noteFilter: noteFilter,
-				dbFallback: async (untilId, sinceId, limit) => {
-					return await this.getUserNotesFromDb({
-						untilId,
-						sinceId,
-						limit,
-						userId: user.id,
-						visibilities: visibilitiesToShow,
-					});
-				},
-			}) : await this.getUserNotesFromDb({
-				untilId: untilId ?? null,
-				sinceId: sinceId ?? null,
-				limit,
-				userId: user.id,
-				visibilities: visibilitiesToShow,
-			});
+				dbFallback: getVisibleUserNotesFromDb,
+			}) : await getVisibleUserNotesFromDb(untilId ?? null, sinceId ?? null, limit);
 
 			if (sinceId) notes.reverse();
 
@@ -595,6 +675,8 @@ export class ActivityPubServerService {
 
 		return await qb
 			.andWhere('note.localOnly = FALSE')
+			// 配送先を指定したノートは相手ごとに見せるかが変わるので、誰でも取れる outbox には載せない
+			.andWhere('(note.deliveryTargets IS NULL OR NOT jsonb_exists(note.deliveryTargets, \'hosts\'))')
 			.limit(ps.limit)
 			.getMany();
 	}
@@ -606,7 +688,8 @@ export class ActivityPubServerService {
 			return;
 		}
 
-		if (await this.activityPubAccessControlService.applyAccessControl(request, reply, true)) {
+		// 相手が署名を検証するために鍵を取りに来るので、署名必須モードでも署名を求めない
+		if (await this.activityPubAccessControlService.applyAccessControl(request, reply, true, false)) {
 			return;
 		}
 
@@ -672,6 +755,21 @@ export class ActivityPubServerService {
 		};
 
 		fastify.register(fastifyAccepts);
+
+		// raw-body shares `request.raw` with the body parser, so a string parser here would switch that stream
+		// to string mode and break raw-body. Keep only the `parseAs: 'buffer'` parsers below. The rest get 415 error.
+		fastify.removeAllContentTypeParsers();
+		// ブロックや配送先の指定で、同じ URL でも相手によって返す内容が変わる。
+		// 共有キャッシュ (CDN やリバースプロキシ) が別の相手に使い回さないよう、private にして署名ごとに分ける
+		fastify.addHook('onSend', async (_request, reply, payload) => {
+			const cacheControl = reply.getHeader('Cache-Control');
+			if (typeof cacheControl === 'string' && /^\s*public\b/.test(cacheControl)) {
+				reply.header('Cache-Control', cacheControl.replace(/^\s*public\b/, 'private'));
+			}
+			vary(reply.raw, 'Signature');
+			return payload;
+		});
+
 		fastify.addContentTypeParser('application/activity+json', { parseAs: 'buffer' }, almostDefaultJsonParser);
 		fastify.addContentTypeParser('application/ld+json', { parseAs: 'buffer' }, almostDefaultJsonParser);
 
@@ -727,6 +825,8 @@ export class ActivityPubServerService {
 				return;
 			}
 
+			if (await this.denyAnonymousNoteAccess(note, request, reply)) return;
+
 			reply.header('Cache-Control', 'public, max-age=180');
 			this.setResponseType(request, reply);
 			return this.apRendererService.addContext(await this.apRendererService.renderNote(note, false));
@@ -756,6 +856,14 @@ export class ActivityPubServerService {
 				reply.code(404);
 				return;
 			}
+
+			// /notes/:note と同じく、配送先の指定に従う
+			if (!await this.activityPubAccessControlService.checkNoteAccess(note, request)) {
+				reply.code(404);
+				return;
+			}
+
+			if (await this.denyAnonymousNoteAccess(note, request, reply)) return;
 
 			reply.header('Cache-Control', 'public, max-age=180');
 			this.setResponseType(request, reply);
@@ -790,7 +898,8 @@ export class ActivityPubServerService {
 				return;
 			}
 
-			if (await this.activityPubAccessControlService.applyAccessControl(request, reply, true)) {
+			// 相手が署名を検証するために鍵を取りに来るので、署名必須モードでも署名を求めない
+			if (await this.activityPubAccessControlService.applyAccessControl(request, reply, true, false)) {
 				return;
 			}
 
@@ -990,7 +1099,7 @@ export class ActivityPubServerService {
 
 			reply.header('Cache-Control', 'public, max-age=180');
 			this.setResponseType(request, reply);
-			return (this.apRendererService.addContext(this.apRendererService.renderFollow(follower, followee)));
+			return (this.apRendererService.addContext(this.apRendererService.renderFollow(follower, followee, this.apRendererService.getLocalFollowRequestActivityId(followRequest))));
 		});
 
 		done();

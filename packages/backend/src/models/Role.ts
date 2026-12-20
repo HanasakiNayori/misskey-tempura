@@ -64,6 +64,13 @@ type CondFormulaValueIsSuspended = {
 };
 
 /**
+ * 不審なログインが検知されている(フラグが立っている)場合のみ成立とする
+ */
+type CondFormulaValueIsSuspiciousLoginDetected = {
+	type: 'isSuspiciousLoginDetected';
+};
+
+/**
  * 鍵アカウントの場合のみ成立とする
  */
 type CondFormulaValueIsLocked = {
@@ -178,6 +185,7 @@ export type RoleCondFormulaValue = { id: string } & (
 	CondFormulaValueIsLocal |
 	CondFormulaValueIsRemote |
 	CondFormulaValueIsSuspended |
+	CondFormulaValueIsSuspiciousLoginDetected |
 	CondFormulaValueIsLocked |
 	CondFormulaValueIsBot |
 	CondFormulaValueIsCat |
@@ -195,7 +203,7 @@ export type RoleCondFormulaValue = { id: string } & (
 	CondFormulaValueActivedLessThan
 );
 
-export type RolePermissionGroupValue = 'Admin' | 'MainModerator' | 'Normal' | 'Community';
+export type RolePermissionGroupValue = 'Admin' | 'MainModerator' | 'Moderator' | 'Normal' | 'Community';
 
 @Entity('role')
 export class MiRole {
@@ -265,7 +273,7 @@ export class MiRole {
 	public isAdministrator: boolean; // 後方互換
 
 	@Column('enum', {
-		enum: ['Admin', 'MainModerator', 'Normal', 'Community'],
+		enum: ['Admin', 'MainModerator', 'Moderator', 'Normal', 'Community'],
 		default: 'Normal',
 	})
 	public permissionGroup: RolePermissionGroupValue;

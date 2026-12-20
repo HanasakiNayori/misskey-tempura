@@ -16,7 +16,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<div v-if="note.user.isBot" :class="$style.isBot">bot</div>
 			<div :class="prefer.s.enableFirefishLikeNoteUI ? $style.firefishLikeUserName : $style.username"><MkAcct :user="note.user"/></div>
 			<div v-if="note.user.badgeRoles" :class="$style.badgeRoles">
-				<img v-for="(role, i) in note.user.badgeRoles" :key="i" v-tooltip="role.name" :class="$style.badgeRole" :src="role.iconUrl!"/>
+				<img v-for="(role, i) in note.user.badgeRoles" :key="i" v-tooltip="role.name" :class="$style.badgeRole" :src="getProxiedImageUrl(role.iconUrl!, 'preview')"/>
 			</div>
 		</div>
 	</template>
@@ -30,7 +30,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<div v-if="note.user.isBot" :class="$style.isBot">bot</div>
 		<div :class="prefer.s.enableFirefishLikeNoteUI ? $style.firefishLikeUserName : $style.username"><MkAcct :user="note.user"/></div>
 		<div v-if="note.user.badgeRoles" :class="$style.badgeRoles">
-			<img v-for="(role, i) in note.user.badgeRoles" :key="i" v-tooltip="role.name" :class="$style.badgeRole" :src="role.iconUrl!"/>
+			<img v-for="(role, i) in note.user.badgeRoles" :key="i" v-tooltip="role.name" :class="$style.badgeRole" :src="getProxiedImageUrl(role.iconUrl!, 'preview')"/>
 		</div>
 	</template>
 	<div :class="prefer.s.enableFirefishLikeNoteUI ? $style.firefishLikeInfo : $style.info">
@@ -64,7 +64,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<span v-if="note.channel" style="margin-left: 0.5em;"><i v-tooltip="note.channel.name" class="ti ti-device-tv"></i></span>
 			<span v-if="note.deleteAt" style="margin-left: 0.5em;" :title="i18n.tsx.noteDeletationAt({ time: dateTimeFormat.format(new Date(note.deleteAt)) })"><i class="ti ti-bomb"></i></span>
 		</div>
-		<MkInstanceTicker v-if="prefer.s.enableFirefishLikeNoteUI && showTicker" :class="ticker" :host="props.note.user.host" :instance="props.note.user.instance"/>
+		<MkInstanceTicker v-if="prefer.s.enableFirefishLikeNoteUI && showTicker" :class="$style.ticker" :host="props.note.user.host" :instance="props.note.user.instance"/>
 	</div>
 </header>
 </template>
@@ -75,10 +75,11 @@ import * as Misskey from 'misskey-js';
 import MkDeliveryTargetsDisplay from './MkDeliveryTargetsDisplay.vue';
 import MkInstanceTicker from '@/components/MkInstanceTicker.vue';
 import { i18n } from '@/i18n.js';
-import { notePage } from '@/filters/note.js';
-import { userPage } from '@/filters/user.js';
+import { notePage } from '@@/js/note.js';
+import { userPage } from '@@/js/user.js';
 import { dateTimeFormat } from '@/utility/intl-const.js';
 import { DI } from '@/di.js';
+import { getProxiedImageUrl } from '@/utility/media-proxy.js';
 import { useTooltip } from '@/composables/use-tooltip.js';
 import * as os from '@/os.js';
 import { prefer } from '@/preferences.js';

@@ -6,10 +6,25 @@
 import { Injectable, Inject } from '@nestjs/common';
 import { DI } from '@/di-symbols.js';
 import type { MiMeta } from '@/models/Meta.js';
+import type { Config } from '@/config.js';
+import type { RolesRepository } from '@/models/_.js';
+import { In } from 'typeorm';
 import { ModerationLogService } from '@/core/ModerationLogService.js';
 import { Endpoint } from '@/server/api/endpoint-base.js';
-import { MetaService } from '@/core/MetaService.js';
+import { MetaService, MetaUpdateConflictError } from '@/core/MetaService.js';
+import { QueueService } from '@/core/QueueService.js';
+import { parseOpenAiCompatibleLlmExtraParamsJson } from '@/core/OpenAiCompatibleLlmService.js';
+import { ApiLoggerService } from '../../ApiLoggerService.js';
 import { ApiError } from '../../error.js';
+import { normalizeSignupPassphrase } from '@/misc/normalize-signup-passphrase.js';
+import { anonymousAccessFlagParamSchemas, applyAnonymousAccessFlagUpdates } from '@/misc/anonymous-access-settings.js';
+import { normalizeDeliveryTargetHostname } from '@/misc/delivery-targets.js';
+import { isValidCidrOrIp, isValidCountryCode, signupIpActions, signupIpCountryModes, signupIpDataFailureModes, signupIpInviteBypassModes, signupIpInviteBypassTargets } from '@/misc/signup-ip-policy.js';
+import { emailValidationActions } from '@/misc/email-validation-policy.js';
+
+function normalizeHostList(hosts: string[]): string[] {
+	return [...new Set(hosts.map(host => normalizeDeliveryTargetHostname(host)).filter((host): host is string => host != null))];
+}
 
 export const meta = {
 	tags: ['admin'],
@@ -19,10 +34,55 @@ export const meta = {
 	kind: 'write:admin:meta',
 
 	errors: {
+		noSuchRole: {
+			message: 'No such role.',
+			code: 'NO_SUCH_ROLE',
+			id: '5f6e7d8c-9b0a-4c1d-8e2f-3a4b5c6d7e03',
+		},
+		roleNotAssignable: {
+			message: 'Only manual roles can be assigned.',
+			code: 'ROLE_NOT_ASSIGNABLE',
+			id: '6a7b8c9d-0e1f-4a2b-9c3d-4e5f6a7b8c04',
+		},
 		followedUserDuplicated: {
 			message: 'Some items in "defaultFollowedUsers" and "forciblyFollowedUsers" are duplicated.',
 			code: 'FOLLOWED_USER_DUPLICATED',
 			id: 'bcf088ec-fec5-42d0-8b9e-16d3b4797a4d',
+		},
+		invalidLoginRiskThresholds: {
+			message: 'loginRiskNotifyThreshold must be less than loginRiskStepUpThreshold.',
+			code: 'INVALID_LOGIN_RISK_THRESHOLDS',
+			id: '0b4b9a0e-6f0d-4c8e-9d3a-5f2f7a1c8e41',
+		},
+		invalidSignupIpCountries: {
+			message: 'signupIpCountries must contain valid ISO 3166-1 alpha-2 country codes.',
+			code: 'INVALID_SIGNUP_IP_COUNTRIES',
+			id: '4a9f2d8e-1b3c-4e5a-9c7d-2e8f1a4b6c90',
+		},
+		emptySignupIpCountryAllowlist: {
+			message: 'signupIpCountries must not be empty when signupIpCountryMode is allowlist.',
+			code: 'EMPTY_SIGNUP_IP_COUNTRY_ALLOWLIST',
+			id: '1e9c3d5a-6b7f-4a2c-8d0e-9f1a2b3c4d5e',
+		},
+		invalidSignupIpCidrs: {
+			message: 'signupIpAllowlistCidrs must contain valid IP addresses or CIDR ranges.',
+			code: 'INVALID_SIGNUP_IP_CIDRS',
+			id: '7c3e1a5b-8d2f-4b6e-a1c9-5f0d3e7b2a41',
+		},
+		invalidEmailValidationAllowlistDomains: {
+			message: 'emailValidationAllowlistDomains must contain valid domain names of at most 253 characters.',
+			code: 'INVALID_EMAIL_VALIDATION_ALLOWLIST_DOMAINS',
+			id: '9af94bb8-e8c0-455a-8896-3ebc1fc58a64',
+		},
+		conflictingLlmUsageRetention: {
+			message: 'LLM usage retention settings were changed concurrently. Reload and try again.',
+			code: 'CONFLICTING_LLM_USAGE_RETENTION',
+			id: '8f08a41f-6c70-4d76-a3f9-33eb2f2b78d2',
+		},
+		invalidServerOpenAIExtraParams: {
+			message: 'serverOpenAIExtraParams must be a JSON object without model, messages, or stream.',
+			code: 'INVALID_SERVER_OPENAI_EXTRA_PARAMS',
+			id: 'b59dcb43-a91e-4b79-83e0-0b062e937261',
 		},
 	},
 } as const;
@@ -67,14 +127,10 @@ export const paramDef = {
 		serverErrorImageUrl: { type: 'string', nullable: true },
 		infoImageUrl: { type: 'string', nullable: true },
 		notFoundImageUrl: { type: 'string', nullable: true },
-		youBlockedImageUrl: { type: 'string', nullable: true },
 		iconUrl: { type: 'string', nullable: true },
-		enableLongIconUrl: { type: 'boolean' },
-		longIconUrl: { type: 'string', nullable: true },
 		app192IconUrl: { type: 'string', nullable: true },
 		app512IconUrl: { type: 'string', nullable: true },
 		backgroundImageUrl: { type: 'string', nullable: true },
-		backgroundImageUrls: { type: 'array', nullable: true },
 		logoImageUrl: { type: 'string', nullable: true },
 		name: { type: 'string', nullable: true },
 		shortName: { type: 'string', nullable: true },
@@ -89,10 +145,28 @@ export const paramDef = {
 				showActivitiesForVisitor: { type: 'boolean', nullable: false },
 			},
 		},
+		recommendedClientPreferences: {
+			type: 'array',
+			maxItems: 100,
+			items: {
+				type: 'object',
+				properties: {
+					key: { type: 'string', minLength: 1, maxLength: 128 },
+					value: {
+						anyOf: [
+							{ type: 'string', maxLength: 8192 },
+							{ type: 'number' },
+							{ type: 'boolean' },
+							{ type: 'null' },
+						],
+					},
+				},
+				required: ['key', 'value'],
+			},
+		},
 		cacheRemoteFiles: { type: 'boolean' },
 		cacheRemoteSensitiveFiles: { type: 'boolean' },
 		emailRequiredForSignup: { type: 'boolean' },
-		approvalRequiredForSignup: { type: 'boolean' },
 		enableHcaptcha: { type: 'boolean' },
 		hcaptchaSiteKey: { type: 'string', nullable: true },
 		hcaptchaSecretKey: { type: 'string', nullable: true },
@@ -106,6 +180,10 @@ export const paramDef = {
 		enableTurnstile: { type: 'boolean' },
 		turnstileSiteKey: { type: 'string', nullable: true },
 		turnstileSecretKey: { type: 'string', nullable: true },
+		enableCap: { type: 'boolean' },
+		capSiteKey: { type: 'string', nullable: true },
+		capSecretKey: { type: 'string', nullable: true },
+		capInstanceUrl: { type: 'string', nullable: true },
 		enableTestcaptcha: { type: 'boolean' },
 		googleAnalyticsMeasurementId: { type: 'string', nullable: true },
 		sensitiveMediaDetection: { type: 'string', enum: ['none', 'all', 'local', 'remote'] },
@@ -116,18 +194,6 @@ export const paramDef = {
 		sensitiveMediaDetectionApiKey: { type: 'string', nullable: true },
 		sensitiveMediaDetectionTimeout: { type: 'integer', minimum: 1 },
 		sensitiveMediaDetectionMaxImagesPerRequest: { type: 'integer', minimum: 1 },
-		openLlmModerationEnabled: { type: 'boolean' },
-		openLlmModerationApiKey: { type: 'string', nullable: true },
-		openLlmModerationIncludeRemote: { type: 'boolean' },
-		openLlmModerationVisibilities: {
-			type: 'array',
-			items: {
-				type: 'string',
-				enum: ['public', 'public_non_ltl', 'home', 'followers', 'specified'],
-			},
-		},
-		openLlmModerationApiUrl: { type: 'string', nullable: true },
-		openLlmModerationModel: { type: 'string', nullable: true },
 		maintainerName: { type: 'string', nullable: true },
 		maintainerEmail: { type: 'string', nullable: true },
 		langs: {
@@ -157,7 +223,6 @@ export const paramDef = {
 		objectStorageBaseUrl: { type: 'string', nullable: true },
 		objectStorageBucket: { type: 'string', nullable: true },
 		objectStoragePrefix: { type: 'string', pattern: /^[a-zA-Z0-9-._]*$/.source, nullable: true },
-		objectStoragePrefixForRemote: { type: 'string', nullable: true },
 		objectStorageEndpoint: { type: 'string', nullable: true },
 		objectStorageRegion: { type: 'string', nullable: true },
 		objectStoragePort: { type: 'integer', nullable: true },
@@ -167,7 +232,6 @@ export const paramDef = {
 		objectStorageUseProxy: { type: 'boolean' },
 		objectStorageSetPublicRead: { type: 'boolean' },
 		objectStorageS3ForcePathStyle: { type: 'boolean' },
-		objectStorageCacheDays: { type: 'integer', nullable: true },
 		enableIpLogging: { type: 'boolean' },
 		enableActiveEmailValidation: { type: 'boolean' },
 		enableVerifymailApi: { type: 'boolean' },
@@ -175,6 +239,18 @@ export const paramDef = {
 		enableTruemailApi: { type: 'boolean' },
 		truemailInstance: { type: 'string', nullable: true },
 		truemailAuthKey: { type: 'string', nullable: true },
+		emailValidationPrivacyRelayAction: { type: 'string', enum: emailValidationActions },
+		emailValidationRoleAccountAction: { type: 'string', enum: emailValidationActions },
+		emailValidationDnsFailureAction: { type: 'string', enum: emailValidationActions },
+		emailValidationSmtpCatchAllAction: { type: 'string', enum: emailValidationActions },
+		emailValidationSmtpInconclusiveAction: { type: 'string', enum: emailValidationActions },
+		emailValidationAllowImplicitMx: { type: 'boolean' },
+		emailValidationRequireSpfOrDmarc: { type: 'boolean' },
+		emailValidationEnableSmtpProbe: { type: 'boolean' },
+		emailValidationAllowlistDomains: {
+			type: 'array',
+			items: { type: 'string' },
+		},
 		enableChartsForRemoteUser: { type: 'boolean' },
 		enableChartsForFederatedInstances: { type: 'boolean' },
 		enableStatsForFederatedInstances: { type: 'boolean' },
@@ -182,7 +258,6 @@ export const paramDef = {
 		enableIdenticonGeneration: { type: 'boolean' },
 		serverRules: { type: 'array', items: { type: 'string' } },
 		bannedEmailDomains: { type: 'array', items: { type: 'string' } },
-		emailWhitelist: { type: 'boolean' },
 		preservedUsernames: { type: 'array', items: { type: 'string' } },
 		manifestJsonOverride: { type: 'string' },
 		enableFanoutTimeline: { type: 'boolean' },
@@ -192,17 +267,8 @@ export const paramDef = {
 		perUserHomeTimelineCacheMax: { type: 'integer' },
 		perUserListTimelineCacheMax: { type: 'integer' },
 		enableReactionsBuffering: { type: 'boolean' },
+		persistNotificationsToDb: { type: 'boolean' },
 		notesPerOneAd: { type: 'integer' },
-		blockMentionsFromUnfamiliarRemoteUsers: { type: 'boolean' },
-		validateMinimumUsernameLength: { type: 'integer', minimum: 1, maximum: 20 },
-		useHanaEntrance: { type: 'boolean' },
-		hanaThemeColor: { type: 'string' },
-		hanaThemeAltColor: { type: 'string' },
-		hanaThemeWeakOpacity: { type: 'number' },
-		hanaModeIcon: { type: 'string', nullable: true },
-		hanaModeIconSize: { type: 'number' },
-		hanaModeIconRadius: { type: 'number' },
-		hanaModeBackground: { type: 'string', nullable: true },
 		silencedHosts: {
 			type: 'array',
 			nullable: true,
@@ -267,9 +333,68 @@ export const paramDef = {
 		remoteNotesCleaningExpiryDaysForEachNotes: { type: 'number' },
 		remoteNotesCleaningMaxProcessingDurationInMinutes: { type: 'number' },
 		showRoleBadgesOfRemoteUsers: { type: 'boolean' },
+		// tempura: フォーク独自の設定
+		youBlockedImageUrl: { type: 'string', nullable: true },
+		enableLongIconUrl: { type: 'boolean' },
+		longIconUrl: { type: 'string', nullable: true },
+		backgroundImageUrls: { type: 'array', nullable: true },
+		approvalRequiredForSignup: { type: 'boolean' },
+		defaultRequireSigninToViewContents: { type: 'boolean' },
+		openLlmModerationEnabled: { type: 'boolean' },
+		openLlmModerationApiKey: { type: 'string', nullable: true },
+		openLlmModerationIncludeRemote: { type: 'boolean' },
+		openLlmModerationVisibilities: {
+			type: 'array',
+			items: {
+				type: 'string',
+				enum: ['public', 'public_non_ltl', 'home', 'followers', 'specified'],
+			},
+		},
+		openLlmModerationApiUrl: { type: 'string', nullable: true },
+		openLlmModerationModel: { type: 'string', nullable: true },
+		objectStoragePrefixForRemote: { type: 'string', nullable: true },
+		objectStorageCacheDays: { type: 'integer', nullable: true },
+		enableLoginRiskDetection: { type: 'boolean' },
+		loginRiskNotifyThreshold: { type: 'integer', minimum: 1, maximum: 1000 },
+		loginRiskStepUpThreshold: { type: 'integer', minimum: 1, maximum: 1000 },
+		loginRiskFlagUnverifiedUsers: { type: 'boolean' },
+		loginRiskShowDetailsToUser: { type: 'boolean' },
+		enableSignupIpRestriction: { type: 'boolean' },
+		signupIpCountryMode: { type: 'string', enum: [...signupIpCountryModes] },
+		signupIpCountries: { type: 'array', items: { type: 'string', minLength: 2, maxLength: 2 } },
+		signupIpCountryAction: { type: 'string', enum: [...signupIpActions] },
+		signupIpUnknownCountryAction: { type: 'string', enum: [...signupIpActions] },
+		signupIpUntrustedIpAction: { type: 'string', enum: [...signupIpActions] },
+		signupIpDataFailureMode: { type: 'string', enum: [...signupIpDataFailureModes] },
+		signupIpTorAction: { type: 'string', enum: [...signupIpActions] },
+		signupIpSpamhausDropAction: { type: 'string', enum: [...signupIpActions] },
+		signupIpVpnAction: { type: 'string', enum: [...signupIpActions] },
+		signupIpDatacenterAction: { type: 'string', enum: [...signupIpActions] },
+		signupIpIcloudRelayAction: { type: 'string', enum: [...signupIpActions] },
+		signupIpInviteBypassMode: { type: 'string', enum: [...signupIpInviteBypassModes] },
+		signupIpInviteBypassTargets: { type: 'array', items: { type: 'string', enum: [...signupIpInviteBypassTargets] } },
+		signupIpAllowlistCidrs: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 64 } },
+		signupIpAllowlistAsns: { type: 'array', items: { type: 'integer', minimum: 1, maximum: 4294967295 } },
+		signupIpLogRetentionDays: { type: 'integer', minimum: 1, maximum: 365 },
+		emailWhitelist: { type: 'boolean' },
+		blockMentionsFromUnfamiliarRemoteUsers: { type: 'boolean' },
+		validateMinimumUsernameLength: { type: 'integer', minimum: 1, maximum: 20 },
+		useHanaEntrance: { type: 'boolean' },
+		hanaThemeColor: { type: 'string' },
+		hanaThemeAltColor: { type: 'string' },
+		hanaThemeWeakOpacity: { type: 'number' },
+		hanaModeIcon: { type: 'string', nullable: true },
+		hanaModeIconSize: { type: 'number' },
+		hanaModeIconRadius: { type: 'number' },
+		hanaModeBackground: { type: 'string', nullable: true },
+		requireSignedApFetch: { type: 'boolean' },
+		allowUnregisteredApSignerVerification: { type: 'boolean' },
+		proxyAccountFollowMode: { type: 'string', enum: ['always', 'skipIfFollowed', 'disabled'] },
+		...anonymousAccessFlagParamSchemas,
 		customSplashText: { type: 'array', nullable: true, items: {
 			type: 'string',
 		} },
+		offlinePageConfig: { type: 'string', nullable: true },
 		defaultFollowedUsers: {
 			type: 'array', nullable: true, items: {
 				type: 'string',
@@ -293,6 +418,13 @@ export const paramDef = {
 		enableFsTotal: { type: 'boolean' },
 		customFsTotal: { type: 'integer', nullable: true },
 		secondsPerSignup: { type: 'integer' },
+		fixedInviteCode: { type: 'string', nullable: true, maxLength: 128 },
+		fixedInviteCodeRoleIds: {
+			type: 'array',
+			items: { type: 'string', format: 'misskey:id' },
+			maxItems: 32,
+		},
+		signupPassphrase: { type: 'string', nullable: true, maxLength: 256 },
 		entranceShowTimeLine: { type: 'boolean' },
 		entranceShowFeatured: { type: 'boolean' },
 		entranceShowEmojis: { type: 'boolean' },
@@ -307,9 +439,18 @@ export const paramDef = {
 		entranceMarginRight: { type: 'integer' },
 		entranceMarginTop: { type: 'integer' },
 		entranceMarginBottom: { type: 'integer' },
-		serverGeminiEnabled: { type: 'boolean' },
-		serverGeminiApiKey: { type: 'string', nullable: true },
-		serverGeminiModels: { type: 'string', nullable: false },
+		llmUsageRetentionMonths: { type: 'integer', minimum: 0, maximum: 1200 },
+		expectedLlmUsageRetentionMonths: { type: 'integer', minimum: 0, maximum: 1200 },
+		expectedLlmUsageStartedAt: { type: 'string', maxLength: 64 },
+		serverOpenAIEnabled: { type: 'boolean' },
+		serverOpenAIApiKey: { type: 'string', nullable: true, maxLength: 1024 },
+		serverOpenAIBaseURL: { type: 'string', nullable: true, maxLength: 512 },
+		serverOpenAIModels: { type: 'string', nullable: false, maxLength: 512 },
+		serverOpenAITemperature: { type: 'number', nullable: true },
+		serverOpenAIMaxTokens: { type: 'integer', nullable: true, minimum: 1 },
+		serverOpenAITopP: { type: 'number', nullable: true },
+		serverOpenAIReasoningEffort: { type: 'string', nullable: true, maxLength: 64 },
+		serverOpenAIExtraParams: { type: 'string', nullable: true, maxLength: 8192 },
 		customCursorUrl: { type: 'string', nullable: true },
 		customCursorPointerUrl: { type: 'string', nullable: true },
 		customCursorTextUrl: { type: 'string', nullable: true },
@@ -337,14 +478,127 @@ export const paramDef = {
 	required: [],
 } as const;
 
+const TEMPURA_DIRECT_META_KEYS = [
+	'enableLongIconUrl',
+	'longIconUrl',
+	'youBlockedImageUrl',
+	'approvalRequiredForSignup',
+	'defaultRequireSigninToViewContents',
+	'openLlmModerationEnabled',
+	'openLlmModerationIncludeRemote',
+	'openLlmModerationVisibilities',
+	'objectStoragePrefixForRemote',
+	'objectStorageCacheDays',
+	'enableLoginRiskDetection',
+	'loginRiskNotifyThreshold',
+	'loginRiskStepUpThreshold',
+	'loginRiskFlagUnverifiedUsers',
+	'loginRiskShowDetailsToUser',
+	'enableSignupIpRestriction',
+	'signupIpCountryMode',
+	'signupIpCountryAction',
+	'signupIpUnknownCountryAction',
+	'signupIpUntrustedIpAction',
+	'signupIpDataFailureMode',
+	'signupIpTorAction',
+	'signupIpSpamhausDropAction',
+	'signupIpVpnAction',
+	'signupIpDatacenterAction',
+	'signupIpIcloudRelayAction',
+	'signupIpInviteBypassMode',
+	'signupIpLogRetentionDays',
+	'emailWhitelist',
+	'requireSignedApFetch',
+	'allowUnregisteredApSignerVerification',
+	'proxyAccountFollowMode',
+	'offlinePageConfig',
+	'blockMentionsFromUnfamiliarRemoteUsers',
+	'validateMinimumUsernameLength',
+	'useHanaEntrance',
+	'hanaThemeColor',
+	'hanaThemeAltColor',
+	'hanaThemeWeakOpacity',
+	'hanaModeIcon',
+	'hanaModeIconSize',
+	'hanaModeIconRadius',
+	'hanaModeBackground',
+	'deeplFreeMode',
+	'enableCpuModel',
+	'customCpuModel',
+	'enableCpuCore',
+	'customCpuCore',
+	'enableMemTotal',
+	'customMemTotal',
+	'enableFsTotal',
+	'customFsTotal',
+	'secondsPerSignup',
+	'entranceShowTimeLine',
+	'entranceShowFeatured',
+	'entranceShowEmojis',
+	'entranceShowStats',
+	'entranceShowFederation',
+	'entranceShowDashboard',
+	'entranceShowSignup',
+	'entranceShowAnotherInstance',
+	'entranceShowSignin',
+	'entranceMarginLeft',
+	'entranceMarginRight',
+	'entranceMarginTop',
+	'entranceMarginBottom',
+	'llmUsageRetentionMonths',
+	'serverOpenAIEnabled',
+	'serverOpenAIApiKey',
+	'serverOpenAIBaseURL',
+	'serverOpenAIModels',
+	'serverOpenAITemperature',
+	'serverOpenAIMaxTokens',
+	'serverOpenAITopP',
+	'serverOpenAIReasoningEffort',
+	'customCursorUrl',
+	'customCursorPointerUrl',
+	'customCursorTextUrl',
+	'customCursorProgressUrl',
+	'customCursorWaitUrl',
+	'enableContactForm',
+	'contactFormLimit',
+	'contactFormRequireAuth',
+] as const satisfies readonly (keyof MiMeta)[];
+
+function assignTempuraDirectFields<K extends keyof MiMeta>(
+	set: Partial<MiMeta>,
+	ps: { [P in K]?: MiMeta[P] },
+	keys: readonly K[],
+): void {
+	for (const key of keys) {
+		const value = ps[key];
+		// nullable な設定では null も保存対象なので、未指定 (undefined) だけを除外する
+		if (value !== undefined) {
+			Object.assign(set, { [key]: value });
+		}
+	}
+}
+
+function trimToNull(value: string | null): string | null {
+	const trimmed = value?.trim() ?? '';
+	return trimmed === '' ? null : trimmed;
+}
+
 @Injectable()
 export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-disable-line import/no-default-export
 	constructor(
+		@Inject(DI.config)
+		private config: Config,
+
 		@Inject(DI.meta)
 		private serverSettings: MiMeta,
 
+		@Inject(DI.rolesRepository)
+		private rolesRepository: RolesRepository,
+
 		private metaService: MetaService,
 		private moderationLogService: ModerationLogService,
+		private queueService: QueueService,
+		private apiLoggerService: ApiLoggerService,
 	) {
 		super(meta, paramDef, async (ps, me) => {
 			const set = {} as Partial<MiMeta>;
@@ -362,7 +616,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			}
 
 			if (Array.isArray(ps.blockedHosts)) {
-				set.blockedHosts = ps.blockedHosts.filter(Boolean).map(x => x.toLowerCase());
+				set.blockedHosts = normalizeHostList(ps.blockedHosts);
 			}
 
 			if (Array.isArray(ps.sensitiveWords)) {
@@ -376,7 +630,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			}
 			if (Array.isArray(ps.silencedHosts)) {
 				let lastValue = '';
-				set.silencedHosts = ps.silencedHosts.sort().filter((h) => {
+				set.silencedHosts = normalizeHostList(ps.silencedHosts).sort().filter((h) => {
 					const lv = lastValue;
 					lastValue = h;
 					return h !== '' && h !== lv && !set.blockedHosts?.includes(h);
@@ -384,7 +638,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			}
 			if (Array.isArray(ps.mediaSilencedHosts)) {
 				let lastValue = '';
-				set.mediaSilencedHosts = ps.mediaSilencedHosts.sort().filter((h) => {
+				set.mediaSilencedHosts = normalizeHostList(ps.mediaSilencedHosts).sort().filter((h) => {
 					const lv = lastValue;
 					lastValue = h;
 					return h !== '' && h !== lv && !set.blockedHosts?.includes(h);
@@ -404,14 +658,6 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 
 			if (ps.iconUrl !== undefined) {
 				set.iconUrl = ps.iconUrl;
-			}
-
-			if (ps.enableLongIconUrl !== undefined) {
-				set.enableLongIconUrl = ps.enableLongIconUrl;
-			}
-
-			if (ps.longIconUrl !== undefined) {
-				set.longIconUrl = ps.longIconUrl;
 			}
 
 			if (ps.app192IconUrl !== undefined) {
@@ -434,16 +680,8 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				set.notFoundImageUrl = ps.notFoundImageUrl;
 			}
 
-			if (ps.youBlockedImageUrl !== undefined) {
-				set.youBlockedImageUrl = ps.youBlockedImageUrl;
-			}
-
 			if (ps.backgroundImageUrl !== undefined) {
 				set.backgroundImageUrl = ps.backgroundImageUrl;
-			}
-
-			if (ps.backgroundImageUrls !== undefined) {
-				set.backgroundImageUrls = ps.backgroundImageUrls ?? [];
 			}
 
 			if (ps.logoImageUrl !== undefined) {
@@ -477,6 +715,11 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				};
 			}
 
+			if (ps.recommendedClientPreferences !== undefined) {
+				const keys = ps.recommendedClientPreferences.map(x => x.key);
+				set.recommendedClientPreferences = ps.recommendedClientPreferences.filter((x, i) => keys.indexOf(x.key) === i);
+			}
+
 			if (ps.cacheRemoteFiles !== undefined) {
 				set.cacheRemoteFiles = ps.cacheRemoteFiles;
 			}
@@ -487,10 +730,6 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 
 			if (ps.emailRequiredForSignup !== undefined) {
 				set.emailRequiredForSignup = ps.emailRequiredForSignup;
-			}
-
-			if (ps.approvalRequiredForSignup !== undefined) {
-				set.approvalRequiredForSignup = ps.approvalRequiredForSignup;
 			}
 
 			if (ps.enableHcaptcha !== undefined) {
@@ -545,6 +784,22 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				set.turnstileSecretKey = ps.turnstileSecretKey;
 			}
 
+			if (ps.enableCap !== undefined) {
+				set.enableCap = ps.enableCap;
+			}
+
+			if (ps.capSiteKey !== undefined) {
+				set.capSiteKey = ps.capSiteKey;
+			}
+
+			if (ps.capSecretKey !== undefined) {
+				set.capSecretKey = ps.capSecretKey;
+			}
+
+			if (ps.capInstanceUrl !== undefined) {
+				set.capInstanceUrl = ps.capInstanceUrl;
+			}
+
 			if (ps.enableTestcaptcha !== undefined) {
 				set.enableTestcaptcha = ps.enableTestcaptcha;
 			}
@@ -585,36 +840,6 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 
 			if (ps.sensitiveMediaDetectionMaxImagesPerRequest !== undefined) {
 				set.sensitiveMediaDetectionMaxImagesPerRequest = ps.sensitiveMediaDetectionMaxImagesPerRequest;
-			}
-
-			if (ps.openLlmModerationEnabled !== undefined) {
-				set.openLlmModerationEnabled = ps.openLlmModerationEnabled;
-			}
-
-			if (ps.openLlmModerationApiKey !== undefined) {
-				if (ps.openLlmModerationApiKey === '') {
-					set.openLlmModerationApiKey = null;
-				} else {
-					set.openLlmModerationApiKey = ps.openLlmModerationApiKey;
-				}
-			}
-
-			if (ps.openLlmModerationIncludeRemote !== undefined) {
-				set.openLlmModerationIncludeRemote = ps.openLlmModerationIncludeRemote;
-			}
-
-			if (ps.openLlmModerationVisibilities !== undefined) {
-				set.openLlmModerationVisibilities = ps.openLlmModerationVisibilities;
-			}
-
-			if (ps.openLlmModerationApiUrl !== undefined) {
-				const trimmed = ps.openLlmModerationApiUrl?.trim() ?? '';
-				set.openLlmModerationApiUrl = trimmed === '' ? null : trimmed;
-			}
-
-			if (ps.openLlmModerationModel !== undefined) {
-				const trimmed = ps.openLlmModerationModel?.trim() ?? '';
-				set.openLlmModerationModel = trimmed === '' ? null : trimmed;
 			}
 
 			if (ps.maintainerName !== undefined) {
@@ -709,10 +934,6 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				set.objectStoragePrefix = ps.objectStoragePrefix;
 			}
 
-			if (ps.objectStoragePrefixForRemote !== undefined) {
-				set.objectStoragePrefixForRemote = ps.objectStoragePrefixForRemote;
-			}
-
 			if (ps.objectStorageEndpoint !== undefined) {
 				set.objectStorageEndpoint = ps.objectStorageEndpoint;
 			}
@@ -747,10 +968,6 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 
 			if (ps.objectStorageS3ForcePathStyle !== undefined) {
 				set.objectStorageS3ForcePathStyle = ps.objectStorageS3ForcePathStyle;
-			}
-
-			if (ps.objectStorageCacheDays !== undefined) {
-				set.objectStorageCacheDays = ps.objectStorageCacheDays;
 			}
 
 			if (ps.deeplAuthKey !== undefined) {
@@ -803,6 +1020,46 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				} else {
 					set.truemailAuthKey = ps.truemailAuthKey;
 				}
+			}
+
+			if (ps.emailValidationPrivacyRelayAction !== undefined) {
+				set.emailValidationPrivacyRelayAction = ps.emailValidationPrivacyRelayAction;
+			}
+
+			if (ps.emailValidationRoleAccountAction !== undefined) {
+				set.emailValidationRoleAccountAction = ps.emailValidationRoleAccountAction;
+			}
+
+			if (ps.emailValidationDnsFailureAction !== undefined) {
+				set.emailValidationDnsFailureAction = ps.emailValidationDnsFailureAction;
+			}
+
+			if (ps.emailValidationSmtpCatchAllAction !== undefined) {
+				set.emailValidationSmtpCatchAllAction = ps.emailValidationSmtpCatchAllAction;
+			}
+
+			if (ps.emailValidationSmtpInconclusiveAction !== undefined) {
+				set.emailValidationSmtpInconclusiveAction = ps.emailValidationSmtpInconclusiveAction;
+			}
+
+			if (ps.emailValidationAllowImplicitMx !== undefined) {
+				set.emailValidationAllowImplicitMx = ps.emailValidationAllowImplicitMx;
+			}
+
+			if (ps.emailValidationRequireSpfOrDmarc !== undefined) {
+				set.emailValidationRequireSpfOrDmarc = ps.emailValidationRequireSpfOrDmarc;
+			}
+
+			if (ps.emailValidationEnableSmtpProbe !== undefined) {
+				set.emailValidationEnableSmtpProbe = ps.emailValidationEnableSmtpProbe;
+			}
+
+			if (ps.emailValidationAllowlistDomains !== undefined) {
+				const normalizedEntries = ps.emailValidationAllowlistDomains.map(host => normalizeDeliveryTargetHostname(host));
+				if (ps.emailValidationAllowlistDomains.some(host => host.includes(':')) || normalizedEntries.some(host => host == null || host.length > 253)) {
+					throw new ApiError(meta.errors.invalidEmailValidationAllowlistDomains);
+				}
+				set.emailValidationAllowlistDomains = [...new Set(normalizedEntries.filter((host): host is string => host != null))];
 			}
 
 			if (ps.enableChartsForRemoteUser !== undefined) {
@@ -865,16 +1122,18 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				set.enableReactionsBuffering = ps.enableReactionsBuffering;
 			}
 
+			// config (yaml) で notificationsPersistToDb が明示されている場合はそちらが優先され、
+			// 管理画面からの更新は反映されない
+			if (ps.persistNotificationsToDb !== undefined && this.config.notificationsPersistToDb == null) {
+				set.persistNotificationsToDb = ps.persistNotificationsToDb;
+			}
+
 			if (ps.notesPerOneAd !== undefined) {
 				set.notesPerOneAd = ps.notesPerOneAd;
 			}
 
 			if (ps.bannedEmailDomains !== undefined) {
 				set.bannedEmailDomains = ps.bannedEmailDomains;
-			}
-
-			if (ps.emailWhitelist !== undefined) {
-				set.emailWhitelist = ps.emailWhitelist;
 			}
 
 			if (ps.urlPreviewEnabled !== undefined) {
@@ -920,7 +1179,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			}
 
 			if (Array.isArray(ps.federationHosts)) {
-				set.federationHosts = ps.federationHosts.filter(Boolean).map(x => x.toLowerCase());
+				set.federationHosts = normalizeHostList(ps.federationHosts);
 			}
 
 			if (ps.singleUserMode !== undefined) {
@@ -959,48 +1218,69 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				set.showRoleBadgesOfRemoteUsers = ps.showRoleBadgesOfRemoteUsers;
 			}
 
+			// tempura: フォーク独自の設定
+			assignTempuraDirectFields(set, ps, TEMPURA_DIRECT_META_KEYS);
+			applyAnonymousAccessFlagUpdates(set, ps);
+
+			if (ps.backgroundImageUrls !== undefined) {
+				set.backgroundImageUrls = ps.backgroundImageUrls ?? [];
+			}
+
+			if (ps.openLlmModerationApiKey !== undefined) {
+				set.openLlmModerationApiKey = ps.openLlmModerationApiKey === '' ? null : ps.openLlmModerationApiKey;
+			}
+
+			if (ps.openLlmModerationApiUrl !== undefined) {
+				set.openLlmModerationApiUrl = trimToNull(ps.openLlmModerationApiUrl);
+			}
+
+			if (ps.openLlmModerationModel !== undefined) {
+				set.openLlmModerationModel = trimToNull(ps.openLlmModerationModel);
+			}
+
+			if (ps.loginRiskNotifyThreshold !== undefined || ps.loginRiskStepUpThreshold !== undefined) {
+				const notify = set.loginRiskNotifyThreshold ?? this.serverSettings.loginRiskNotifyThreshold;
+				const stepUp = set.loginRiskStepUpThreshold ?? this.serverSettings.loginRiskStepUpThreshold;
+				if (notify >= stepUp) {
+					throw new ApiError(meta.errors.invalidLoginRiskThresholds);
+				}
+			}
+
+			if (ps.signupIpCountries !== undefined) {
+				const normalized = [...new Set(ps.signupIpCountries.map(c => c.trim().toUpperCase()))];
+				if (normalized.some(c => !isValidCountryCode(c))) {
+					throw new ApiError(meta.errors.invalidSignupIpCountries);
+				}
+				set.signupIpCountries = normalized;
+			}
+
+			if (ps.enableSignupIpRestriction !== undefined || ps.signupIpCountryMode !== undefined || ps.signupIpCountries !== undefined) {
+				const enabled = set.enableSignupIpRestriction ?? this.serverSettings.enableSignupIpRestriction;
+				const countryMode = set.signupIpCountryMode ?? this.serverSettings.signupIpCountryMode;
+				const countries = set.signupIpCountries ?? this.serverSettings.signupIpCountries;
+				if (enabled && countryMode === 'allowlist' && countries.length === 0) {
+					throw new ApiError(meta.errors.emptySignupIpCountryAllowlist);
+				}
+			}
+
+			if (ps.signupIpInviteBypassTargets !== undefined) {
+				set.signupIpInviteBypassTargets = [...new Set(ps.signupIpInviteBypassTargets)];
+			}
+
+			if (ps.signupIpAllowlistCidrs !== undefined) {
+				const normalized = [...new Set(ps.signupIpAllowlistCidrs.map(c => c.trim()).filter(c => c.length > 0))];
+				if (normalized.some(c => !isValidCidrOrIp(c))) {
+					throw new ApiError(meta.errors.invalidSignupIpCidrs);
+				}
+				set.signupIpAllowlistCidrs = normalized;
+			}
+
+			if (ps.signupIpAllowlistAsns !== undefined) {
+				set.signupIpAllowlistAsns = [...new Set(ps.signupIpAllowlistAsns)];
+			}
+
 			if (Array.isArray(ps.customSplashText)) {
 				set.customSplashText = ps.customSplashText.filter(Boolean);
-			}
-
-			if (ps.blockMentionsFromUnfamiliarRemoteUsers !== undefined) {
-				set.blockMentionsFromUnfamiliarRemoteUsers = ps.blockMentionsFromUnfamiliarRemoteUsers;
-			}
-
-			if (ps.validateMinimumUsernameLength !== undefined) {
-				set.validateMinimumUsernameLength = ps.validateMinimumUsernameLength;
-			}
-
-			if (ps.useHanaEntrance !== undefined) {
-				set.useHanaEntrance = ps.useHanaEntrance;
-			}
-
-			if (ps.hanaThemeColor !== undefined) {
-				set.hanaThemeColor = ps.hanaThemeColor;
-			}
-
-			if (ps.hanaThemeAltColor !== undefined) {
-				set.hanaThemeAltColor = ps.hanaThemeAltColor;
-			}
-
-			if (ps.hanaThemeWeakOpacity !== undefined) {
-				set.hanaThemeWeakOpacity = ps.hanaThemeWeakOpacity;
-			}
-
-			if (ps.hanaModeIcon !== undefined) {
-				set.hanaModeIcon = ps.hanaModeIcon;
-			}
-
-			if (ps.hanaModeIconSize !== undefined) {
-				set.hanaModeIconSize = ps.hanaModeIconSize;
-			}
-
-			if (ps.hanaModeIconRadius !== undefined) {
-				set.hanaModeIconRadius = ps.hanaModeIconRadius;
-			}
-
-			if (ps.hanaModeBackground !== undefined) {
-				set.hanaModeBackground = ps.hanaModeBackground;
 			}
 
 			if (Array.isArray(ps.defaultFollowedUsers)) {
@@ -1019,152 +1299,47 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				set.forciblyFollowedUsers = ps.forciblyFollowedUsers.filter(Boolean);
 			}
 
-			if (ps.deeplFreeMode !== undefined) {
-				set.deeplFreeMode = ps.deeplFreeMode;
-			}
-
 			if (ps.deeplFreeInstance !== undefined) {
-				if (ps.deeplFreeInstance === '') {
-					set.deeplFreeInstance = null;
-				} else {
-					set.deeplFreeInstance = ps.deeplFreeInstance;
+				set.deeplFreeInstance = ps.deeplFreeInstance === '' ? null : ps.deeplFreeInstance;
+			}
+
+			if (ps.fixedInviteCode !== undefined) {
+				// 招待コードの入力欄は前後の空白を除いて照合するため、保存時にも除いておく
+				set.fixedInviteCode = trimToNull(ps.fixedInviteCode);
+			}
+
+			if (ps.fixedInviteCodeRoleIds !== undefined) {
+				const roleIds = [...new Set(ps.fixedInviteCodeRoleIds)];
+				if (roleIds.length > 0) {
+					const roles = await this.rolesRepository.findBy({
+						id: In(roleIds),
+					});
+					if (roles.length !== roleIds.length) {
+						throw new ApiError(meta.errors.noSuchRole);
+					}
+					if (roles.some(role => role.target !== 'manual')) {
+						throw new ApiError(meta.errors.roleNotAssignable);
+					}
 				}
+				set.fixedInviteCodeRoleIds = roleIds;
 			}
 
-			if (ps.enableCpuModel !== undefined) {
-				set.enableCpuModel = ps.enableCpuModel;
-			}
-
-			if (ps.customCpuModel !== undefined) {
-				set.customCpuModel = ps.customCpuModel;
-			}
-
-			if (ps.enableCpuCore !== undefined) {
-				set.enableCpuCore = ps.enableCpuCore;
-			}
-
-			if (ps.customCpuCore !== undefined) {
-				set.customCpuCore = ps.customCpuCore;
-			}
-
-			if (ps.enableMemTotal !== undefined) {
-				set.enableMemTotal = ps.enableMemTotal;
-			}
-
-			if (ps.customMemTotal !== undefined) {
-				set.customMemTotal = ps.customMemTotal;
-			}
-
-			if (ps.enableFsTotal !== undefined) {
-				set.enableFsTotal = ps.enableFsTotal;
-			}
-
-			if (ps.customFsTotal !== undefined) {
-				set.customFsTotal = ps.customFsTotal;
-			}
-
-			if (ps.secondsPerSignup !== undefined) {
-				set.secondsPerSignup = ps.secondsPerSignup;
-			}
-
-			if (ps.entranceShowTimeLine !== undefined) {
-				set.entranceShowTimeLine = ps.entranceShowTimeLine;
-			}
-
-			if (ps.entranceShowFeatured !== undefined) {
-				set.entranceShowFeatured = ps.entranceShowFeatured;
-			}
-
-			if (ps.entranceShowEmojis !== undefined) {
-				set.entranceShowEmojis = ps.entranceShowEmojis;
+			if (ps.signupPassphrase !== undefined) {
+				// 正規化して空になる合言葉 (空白のみ等) は無効扱いにする
+				set.signupPassphrase = (ps.signupPassphrase != null && normalizeSignupPassphrase(ps.signupPassphrase) === '')
+					? null
+					: ps.signupPassphrase;
 			}
 
 			if (Array.isArray(ps.entranceSelectEmojis)) {
 				set.entranceSelectEmojis = ps.entranceSelectEmojis;
 			}
 
-			if (ps.entranceShowStats !== undefined) {
-				set.entranceShowStats = ps.entranceShowStats;
-			}
-
-			if (ps.entranceShowFederation !== undefined) {
-				set.entranceShowFederation = ps.entranceShowFederation;
-			}
-
-			if (ps.entranceShowDashboard !== undefined) {
-				set.entranceShowDashboard = ps.entranceShowDashboard;
-			}
-
-			if (ps.entranceShowSignup !== undefined) {
-				set.entranceShowSignup = ps.entranceShowSignup;
-			}
-
-			if (ps.entranceShowAnotherInstance !== undefined) {
-				set.entranceShowAnotherInstance = ps.entranceShowAnotherInstance;
-			}
-
-			if (ps.entranceShowSignin !== undefined) {
-				set.entranceShowSignin = ps.entranceShowSignin;
-			}
-
-			if (ps.entranceMarginLeft !== undefined) {
-				set.entranceMarginLeft = ps.entranceMarginLeft;
-			}
-
-			if (ps.entranceMarginRight !== undefined) {
-				set.entranceMarginRight = ps.entranceMarginRight;
-			}
-
-			if (ps.entranceMarginTop !== undefined) {
-				set.entranceMarginTop = ps.entranceMarginTop;
-			}
-
-			if (ps.entranceMarginBottom !== undefined) {
-				set.entranceMarginBottom = ps.entranceMarginBottom;
-			}
-
-			if (ps.serverGeminiEnabled !== undefined) {
-				set.serverGeminiEnabled = ps.serverGeminiEnabled;
-			}
-
-			if ( ps.serverGeminiApiKey !== undefined) {
-				set.serverGeminiApiKey = ps.serverGeminiApiKey;
-			}
-
-			if ( ps.serverGeminiModels !== undefined) {
-				set.serverGeminiModels = ps.serverGeminiModels;
-			}
-
-			if (ps.customCursorUrl !== undefined) {
-				set.customCursorUrl = ps.customCursorUrl;
-			}
-
-			if (ps.customCursorPointerUrl !== undefined) {
-				set.customCursorPointerUrl = ps.customCursorPointerUrl;
-			}
-
-			if (ps.customCursorTextUrl !== undefined) {
-				set.customCursorTextUrl = ps.customCursorTextUrl;
-			}
-
-			if (ps.customCursorProgressUrl !== undefined) {
-				set.customCursorProgressUrl = ps.customCursorProgressUrl;
-			}
-
-			if (ps.customCursorWaitUrl !== undefined) {
-				set.customCursorWaitUrl = ps.customCursorWaitUrl;
-			}
-
-			if (ps.enableContactForm !== undefined) {
-				set.enableContactForm = ps.enableContactForm;
-			}
-
-			if (ps.contactFormLimit !== undefined) {
-				set.contactFormLimit = ps.contactFormLimit;
-			}
-
-			if (ps.contactFormRequireAuth !== undefined) {
-				set.contactFormRequireAuth = ps.contactFormRequireAuth;
+			if (ps.serverOpenAIExtraParams !== undefined) {
+				if (!parseOpenAiCompatibleLlmExtraParamsJson(ps.serverOpenAIExtraParams).ok) {
+					throw new ApiError(meta.errors.invalidServerOpenAIExtraParams);
+				}
+				set.serverOpenAIExtraParams = ps.serverOpenAIExtraParams;
 			}
 
 			if (ps.contactFormCategories !== undefined) {
@@ -1192,16 +1367,54 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				set.contactFormCategories = ps.contactFormCategories;
 			}
 
-			const before = await this.metaService.fetch(true);
+			// config で固定された項目の更新だけが指定された場合など、反映対象が空なら
+			// 空の UPDATE でエラーにせず無視する
+			if (Object.keys(set).length === 0) {
+				return;
+			}
 
-			await this.metaService.update(set);
+			const before = await this.metaService.fetch(true);
+			const expectsLlmUsageRetention = ps.expectedLlmUsageRetentionMonths !== undefined || ps.expectedLlmUsageStartedAt !== undefined;
+			if (expectsLlmUsageRetention && (ps.expectedLlmUsageRetentionMonths === undefined || ps.expectedLlmUsageStartedAt === undefined)) {
+				throw new ApiError(meta.errors.conflictingLlmUsageRetention);
+			}
+
+			try {
+				await this.metaService.update(set, expectsLlmUsageRetention ? {
+					llmUsageRetentionMonths: ps.expectedLlmUsageRetentionMonths,
+					llmUsageStartedAt: new Date(ps.expectedLlmUsageStartedAt as string),
+				} : undefined);
+			} catch (error) {
+				if (error instanceof MetaUpdateConflictError) {
+					throw new ApiError(meta.errors.conflictingLlmUsageRetention);
+				}
+				throw error;
+			}
 
 			const after = await this.metaService.fetch(true);
 
+			// 接続先 ID 用の非公開鍵や CAPTCHA のシークレットキーは監査ログにも残さない
+			const { serverOpenAIDestinationKey: _beforeKey, capSecretKey: _beforeCapSecretKey, ...beforeForLog } = before;
+			const { serverOpenAIDestinationKey: _afterKey, capSecretKey: _afterCapSecretKey, ...afterForLog } = after;
 			this.moderationLogService.log(me, 'updateServerSettings', {
-				before,
-				after,
+				before: beforeForLog,
+				after: afterForLog,
 			});
+
+			// 無効から有効に切り替えたら、03:30 を待たずにデータを取得する。失敗しても設定の更新は成功させる
+			const wasIpIntelEnabled = before.enableLoginRiskDetection || before.enableSignupIpRestriction;
+			const isIpIntelEnabled = after.enableLoginRiskDetection || after.enableSignupIpRestriction;
+			if ((!wasIpIntelEnabled && isIpIntelEnabled) || (!before.enableSignupIpRestriction && after.enableSignupIpRestriction)) {
+				try {
+					await this.queueService.systemQueue.add('updateIpIntelligence', {}, {
+						jobId: 'updateIpIntelligence-oneshot',
+						removeOnComplete: true,
+						removeOnFail: true,
+					});
+				} catch (err) {
+					this.apiLoggerService.logger.warn(`failed to enqueue the IP intelligence update: ${err}`);
+				}
+			}
 		});
 	}
 }

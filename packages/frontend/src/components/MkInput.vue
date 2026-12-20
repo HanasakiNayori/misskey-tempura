@@ -44,10 +44,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts">
-type SupportedTypes = 'text' | 'password' | 'email' | 'url' | 'tel' | 'number' | 'search' | 'date' | 'time' | 'datetime-local' | 'color';
+type SupportedTypes = 'text' | 'password' | 'email' | 'url' | 'tel' | 'number' | 'search' | 'date' | 'time' | 'datetime-local' | 'month' | 'color';
 type ModelValueType<T extends SupportedTypes> =
 	T extends 'number' ? number :
-	T extends 'text' | 'password' | 'email' | 'url' | 'tel' | 'search' | 'date' | 'time' | 'datetime-local' | 'color' ? string :
+	T extends 'text' | 'password' | 'email' | 'url' | 'tel' | 'search' | 'date' | 'time' | 'datetime-local' | 'month' | 'color' ? string :
 	never;
 </script>
 
@@ -83,6 +83,8 @@ const props = defineProps<{
 	debounce?: boolean | number;
 	throttle?: boolean | number;
 	manualSave?: boolean;
+	/** number input で空欄を 0 ではなく null として扱う */
+	nullableNumber?: boolean;
 	small?: boolean;
 	large?: boolean;
 }>();
@@ -129,7 +131,11 @@ const onKeydown = (ev: KeyboardEvent) => {
 const updated = () => {
 	changed.value = false;
 	if (props.type === 'number') {
-		emit('update:modelValue', typeof v.value === 'number' ? v.value as ModelValueType<T> : parseFloat(v.value ?? '0') as ModelValueType<T>);
+		if (props.nullableNumber && (v.value == null || v.value === '')) {
+			emit('update:modelValue', null as unknown as ModelValueType<T>);
+		} else {
+			emit('update:modelValue', typeof v.value === 'number' ? v.value as ModelValueType<T> : parseFloat(v.value ?? '0') as ModelValueType<T>);
+		}
 	} else {
 		emit('update:modelValue', v.value ?? '');
 	}
@@ -161,7 +167,7 @@ watch([changed, invalid], ([newChanged, newInvalid]) => {
 }, { immediate: true });
 
 // このコンポーネントが作成された時、非表示状態である場合がある
-// 非表示状態だと要素の幅などは0になってしまうので、定期的に計算する
+// 非表示状態だと要素の幅などは0になってしまうので、ResizeObserverでサイズの変化を監視して計算する
 const updatePadding = (entries: ResizeObserverEntry[]) => {
 	if (inputEl.value == null) return;
 

@@ -4,12 +4,11 @@
  */
 
 import { Inject, Injectable } from '@nestjs/common';
-import { Brackets } from 'typeorm';
 import { Endpoint } from '@/server/api/endpoint-base.js';
 import { DI } from '@/di-symbols.js';
-import { AvatarDecorationService } from '@/core/AvatarDecorationService.js';
-import { sqlLikeEscape } from '@/misc/sql-like-escape.js';
+import { AvatarDecorationService, isImportedAvatarDecoration } from '@/core/AvatarDecorationService.js';
 import { RoleService } from '@/core/RoleService.js';
+import { avatarDecorationSorts, filterAvatarDecorations } from '@/misc/filter-avatar-decorations.js';
 
 export const meta = {
 	tags: ['avatar-decorations'],
@@ -31,6 +30,9 @@ export const meta = {
 				description: { type: 'string', nullable: true },
 				url: { type: 'string' },
 				roleIdsThatCanBeUsedThisDecoration: { type: 'array', items: { type: 'string' } },
+				category: { type: 'string', optional: true, nullable: true },
+				host: { type: 'string', optional: false, nullable: true },
+				isRemote: { type: 'boolean', optional: false, nullable: false },
 			},
 		},
 	},
@@ -41,6 +43,7 @@ export const paramDef = {
 	properties: {
 		query: { type: 'string' },
 		origin: { type: 'string', enum: ['local', 'remote', 'combined'], default: 'combined' },
+		sort: { type: 'string', enum: [...avatarDecorationSorts], default: 'default' },
 		host: { type: 'string', nullable: true },
 		limit: { type: 'integer', minimum: 1, maximum: 100, default: 10 },
 		offset: { type: 'integer', default: 0 },
@@ -56,37 +59,30 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 	) {
 		super(meta, paramDef, async (ps, me) => {
 			const decorations = await this.avatarDecorationService.getAll(true);
-			const query = sqlLikeEscape(ps.query.toLowerCase()); // 検索クエリを小文字に変換
+			const policies = await this.roleService.getUserPolicies(me.id);
 
-			// ユーザーの権限を事前に取得
-			const policies = me ? await this.roleService.getUserPolicies(me.id) : null;
+			const visibleDecorations = decorations.filter(decoration => {
+				const isRemote = isImportedAvatarDecoration(decoration);
+				// リモート由来のデコレーションは、利用できるユーザーにだけ返す (i/update 側でも同じ判定をしている)
+				if (isRemote && !policies.canUseRemoteIconDecorations) return false;
 
-			let filtered = decorations.filter(decoration => {
-				const matchesQuery = decoration.name.toLowerCase().includes(query) ||
-					(decoration.description && decoration.description.toLowerCase().includes(query));
-
-				const isRemote = decoration.name.startsWith('import_');
-				const isLocal = !isRemote;
-
-				return matchesQuery &&
-					(ps.origin === 'combined' ||
-					(ps.origin === 'local' && isLocal) ||
-					(ps.origin === 'remote' && isRemote && (!me || (policies && policies.canUseRemoteIconDecorations)))) &&
-					(!ps.host || !isRemote || decoration.name.split('_')[1] === ps.host);
-			});
-
-			// ソート: ローカルデコレーションを優先し、その後は名前順
-			filtered.sort((a, b) => {
-				const aIsRemote = a.name.startsWith('import_');
-				const bIsRemote = b.name.startsWith('import_');
-				if (aIsRemote !== bIsRemote) return aIsRemote ? 1 : -1;
-				return a.name.localeCompare(b.name);
+				return !ps.host || !isRemote || decoration.host === ps.host;
 			});
 
 			// ページネーション
-			filtered = filtered.slice(ps.offset, ps.offset + ps.limit);
+			const filtered = filterAvatarDecorations(visibleDecorations, { query: ps.query, origin: ps.origin, sort: ps.sort })
+				.slice(ps.offset, ps.offset + ps.limit);
 
-			return filtered;
+			return filtered.map(decoration => ({
+				id: decoration.id,
+				name: decoration.name,
+				description: decoration.description,
+				url: decoration.url,
+				roleIdsThatCanBeUsedThisDecoration: decoration.roleIdsThatCanBeUsedThisDecoration,
+				category: decoration.category,
+				host: decoration.host,
+				isRemote: decoration.isRemote,
+			}));
 		});
 	}
 }

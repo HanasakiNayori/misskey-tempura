@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ref, computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import type { Ref } from 'vue';
 import * as mfm from 'mfm-js';
 import * as Misskey from 'misskey-js';
@@ -13,12 +13,12 @@ import { host } from '@@/js/config.js';
 import { pleaseLogin } from '@/utility/please-login.js';
 import type { OpenOnRemoteOptions } from '@/utility/please-login.js';
 import { checkWordMute } from '@/utility/check-word-mute.js';
-import { misskeyApi, misskeyApiGet } from '@/utility/misskey-api.js';
+import { misskeyApi } from '@/utility/misskey-api.js';
 import * as sound from '@/utility/sound.js';
 import * as os from '@/os.js';
 import { reactionPicker } from '@/utility/reaction-picker.js';
 import { extractUrlFromMfm } from '@/utility/extract-url-from-mfm.js';
-import { getNoteClipMenu, getNoteMenu, getRenoteMenu, getAbuseNoteMenu, getCopyNoteLinkMenu, getQuoteMenu } from '@/utility/get-note-menu.js';
+import { getNoteClipMenu, getNoteMenu, getRenoteMenu, getAbuseNoteMenu, getCopyNoteLinkMenu, getQuoteMenu, performDefaultRenote, runNoteFooterMenuAction } from '@/utility/get-note-menu.js';
 import { noteEvents, useNoteCapture } from '@/composables/use-note-capture.js';
 import { deepClone } from '@/utility/clone.js';
 import { useTooltip } from '@/composables/use-tooltip.js';
@@ -26,20 +26,26 @@ import { claimAchievement } from '@/utility/achievements.js';
 import { showMovedDialog } from '@/utility/show-moved-dialog.js';
 import { getAppearNote } from '@/utility/get-appear-note.js';
 import { normalizeNote } from '@/utility/normalize-note.js';
-import { directRenote } from '@/utility/direct-renote.js';
 import { useViewedRenotes } from '@/composables/useViewedRenotes.js';
 import { prefer } from '@/preferences.js';
+import { canRenoteNote, getEffectiveNoteFooterActions } from '@/utility/note-footer.js';
+import { updateCachedClipNotesCount } from '@/cache.js';
 import { getPluginHandlers } from '@/plugin.js';
 import { $i } from '@/i.js';
 import { i18n } from '@/i18n.js';
 import { globalEvents, useGlobalEvent } from '@/events.js';
+import { getAiTlFilterVerdictForNote } from '@/utility/tempura-script/ai-tl-filter/index.js';
+import { isAiTlFilterVerdict } from '@/utility/tempura-script/ai-tl-filter/core.js';
+import type { AiTlFilterVerdict } from '@/utility/tempura-script/ai-tl-filter/core.js';
 import MkUsersTooltip from '@/components/MkUsersTooltip.vue';
 import MkReactionsViewerDetails from '@/components/MkReactionsViewer.details.vue';
 import MkRippleEffect from '@/components/MkRippleEffect.vue';
-import { notePage } from '@/filters/note.js';
+import { notePage } from '@@/js/note.js';
+import { normalizeReactionForCompare } from '@@/js/emoji-name.js';
 import type { DI as DIType } from '@/di.js';
 import type { ExtractInjectedType } from '@/types/misc.js';
 import type { MenuItem } from '@/types/menu.js';
+import type { WordMuteResult } from '@/utility/check-word-mute.js';
 
 export interface UseNoteProps {
 	note: Misskey.entities.Note;
@@ -67,36 +73,34 @@ export interface UseNoteOptions {
 	currentAntenna?: Ref<Misskey.entities.Antenna | null> | null;
 }
 
-export function calculateMuteStatus<
-	CheckOnly extends boolean,
-	CheckForSensitiveMedia extends boolean,
-	ReturnTypeA = CheckOnly extends true ? boolean : Array<string | string[]> | false | 'sensitiveMute',
-	ReturnTypeB = CheckForSensitiveMedia extends true ? ReturnTypeA : Exclude<ReturnTypeA, 'sensitiveMute'>,
->(
+export function checkNoteWordMute(
 	noteToCheck: Misskey.entities.Note,
 	user: typeof $i,
 	mutedWords: Array<string | string[]> | null,
-	checkForSensitiveMedia: CheckForSensitiveMedia,
-	checkOnly: CheckOnly = false as CheckOnly,
-): ReturnTypeB {
+): WordMuteResult {
 	if (mutedWords != null) {
 		const result = checkWordMute(noteToCheck, user, mutedWords);
-		if (Array.isArray(result)) return checkOnly ? (result.length > 0) as ReturnTypeB : result as ReturnTypeB;
+		if (Array.isArray(result)) return result;
 
 		const replyResult = noteToCheck.reply && checkWordMute(noteToCheck.reply, user, mutedWords);
-		if (Array.isArray(replyResult)) return checkOnly ? (replyResult.length > 0) as ReturnTypeB : replyResult as ReturnTypeB;
+		if (Array.isArray(replyResult)) return replyResult;
 
 		const renoteResult = noteToCheck.renote && checkWordMute(noteToCheck.renote, user, mutedWords);
-		if (Array.isArray(renoteResult)) return checkOnly ? (renoteResult.length > 0) as ReturnTypeB : renoteResult as ReturnTypeB;
+		if (Array.isArray(renoteResult)) return renoteResult;
 	}
 
-	if (checkOnly) return false as ReturnTypeB;
+	return false;
+}
 
+export function checkBuiltinSoftMute(
+	noteToCheck: Misskey.entities.Note,
+	checkForSensitiveMedia: boolean,
+): 'sensitiveMute' | false {
 	if (checkForSensitiveMedia && noteToCheck.files?.some((v) => v.isSensitive)) {
-		return 'sensitiveMute' as ReturnTypeB;
+		return 'sensitiveMute' as never;
 	}
 
-	return false as ReturnTypeB;
+	return false;
 }
 
 /** MkNote, MkNoteDetailedの共通ロジック */
@@ -113,7 +117,7 @@ export function useNote(
 
 	// プラグインの割り込み処理
 	let rawNote = normalizeNote(deepClone(props.note));
-	const hideByPlugin = ref(false);
+	let hideByPlugin = false;
 	const noteViewInterruptors = getPluginHandlers('note_view_interruptor');
 
 	if (noteViewInterruptors.length > 0) {
@@ -121,14 +125,19 @@ export function useNote(
 		for (const interruptor of noteViewInterruptors) {
 			try {
 				result = interruptor.handler(result!) as Misskey.entities.Note | null;
+
+				// nullになった場合（非表示）はこれ以上やることがないのでループを抜ける
+				if (result == null) {
+					break;
+				}
 			} catch (err) {
 				console.error(err);
 			}
 		}
 		if (result == null) {
-			hideByPlugin.value = true;
+			hideByPlugin = true;
 		} else {
-			rawNote = result ? normalizeNote(result) : rawNote;
+			rawNote = normalizeNote(result);
 		}
 	}
 
@@ -154,23 +163,42 @@ export function useNote(
 	const isFavorited = ref<boolean | null>(null);
 
 	// ミュート判定
-	const muted = ref($i ? calculateMuteStatus(appearNote, $i, $i.mutedWords, inTimeline && !tl_withSensitive.value) : false);
-	const hardMuted = ref(props.withHardMute && $i ? calculateMuteStatus(appearNote, $i, $i.hardMutedWords, inTimeline && !tl_withSensitive.value, true) : false);
+	// mutedはミュート解除の操作で書き換わるのでrefだが、hardMutedは解除できないのでリアクティブにしない
+	const initialAiTlFilterMute = $i ? getAiTlFilterVerdictForNote(appearNote) : false;
+	const muted = ref<WordMuteResult | 'sensitiveMute' | AiTlFilterVerdict>(
+		$i ? checkNoteWordMute(appearNote, $i, $i.mutedWords) || checkBuiltinSoftMute(appearNote, inTimeline && !tl_withSensitive.value) || initialAiTlFilterMute : false,
+	);
+	const hardMuted = props.withHardMute && $i ? checkNoteWordMute(appearNote, $i, $i.hardMutedWords) : false;
+	const aiTlFilterMuted = computed(() => isAiTlFilterVerdict(muted.value) ? muted.value : null);
 
-	// 計算プロパティ (Computed)
-	const isMyRenote = computed(() => $i && ($i.id === rawNote.userId));
-	const parsed = computed(() => appearNote.text ? mfm.parse(appearNote.text) : null);
-	const urls = computed(() => parsed.value ? extractUrlFromMfm(parsed.value).filter((url) => appearNote.renote?.url !== url && appearNote.renote?.uri !== url) : null);
-	const isLong = computed(() => shouldCollapsed(appearNote, urls.value ?? []));
-	const collapsed = ref(appearNote.cw == null && isLong.value);
-	const showTicker = computed(() => (prefer.s.instanceTicker === 'always') || (prefer.s.instanceTicker === 'remote' && appearNote.user.instance));
-	const canRenote = computed(() => ['public', 'home'].includes(appearNote.visibility) || (appearNote.visibility === 'followers' && appearNote.userId === $i?.id));
-	const renoteCollapsed = ref(prefer.s.collapseRenotes && isRenote && (($i && ($i.id === rawNote.userId || $i.id === appearNote.userId)) || ($appearNote.myReaction != null) || isViewedRenote(appearNote.id)));
+	// LLM判定はノート表示後に届く。既にワードミュート等で畳まれていない場合だけ後から畳む
+	watch(() => getAiTlFilterVerdictForNote(appearNote), (verdict) => {
+		if (verdict && muted.value === false) {
+			muted.value = verdict;
+		} else if (!verdict && isAiTlFilterVerdict(muted.value)) {
+			muted.value = false;
+		}
+	});
 
-	const pleaseLoginContext = computed<OpenOnRemoteOptions>(() => ({
+	// 導出値
+	// rawNote / appearNote / $i.id / prefer.s は変化しないので一度だけ計算する
+	const isMyRenote = $i != null && ($i.id === rawNote.userId);
+	const parsed = appearNote.text ? mfm.parse(appearNote.text) : null;
+	const urls = parsed ? extractUrlFromMfm(parsed).filter((url) => appearNote.renote?.url !== url && appearNote.renote?.uri !== url) : null;
+	const isLong = shouldCollapsed(appearNote, urls ?? []);
+	const collapsed = ref(appearNote.cw == null && isLong);
+	const canRenote = canRenoteNote(appearNote, $i?.id);
+	const showTicker = (prefer.s.instanceTicker === 'always') || (prefer.s.instanceTicker === 'remote' && appearNote.user.instance);
+	// 閲覧済みリノートは collapseRenotes とは独立した設定なので、collapseRenotes が OFF でも折りたたむ
+	const renoteCollapsed = ref(isRenote && (
+		(prefer.s.collapseRenotes && (($i && ($i.id === rawNote.userId || $i.id === appearNote.userId)) || ($appearNote.myReaction != null))) ||
+		isViewedRenote(appearNote.id)
+	));
+
+	const pleaseLoginContext: OpenOnRemoteOptions = {
 		type: 'lookup',
 		url: `https://${host}/notes/${appearNote.id}`,
-	}));
+	};
 
 	// グローバルイベントの監視
 	useGlobalEvent('noteDeleted', (noteId) => {
@@ -202,10 +230,9 @@ export function useNote(
 
 		if (appearNote.reactionAcceptance === 'likeOnly' && els.reactButton != null) {
 			useTooltip(els.reactButton, async (showing) => {
-				const reactions = !prefer.s.hideReactionUsers ? await misskeyApiGet('notes/reactions', {
+				const reactions = !prefer.s.hideReactionUsers ? await misskeyApi('notes/reactions', {
 					noteId: appearNote.id,
 					limit: 10,
-					_cacheKey_: $appearNote.reactionCount,
 				}) : [];
 				const users = reactions.map(x => x.user);
 				if (users.length < 1 || els.reactButton!.value == null) return;
@@ -225,13 +252,14 @@ export function useNote(
 	// 共通アクション関数群
 	async function renote() {
 		if (props.mock) return;
-		const isLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext.value });
+		const isLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext });
 		if (!isLoggedIn) return;
 		showMovedDialog();
 		if (els.renoteButton == null) return;
 
-		if (prefer.s.directRenote) {
-			directRenote({
+		const quoteFooterActionEnabled = getEffectiveNoteFooterActions(prefer.s.noteFooterActions, prefer.s.showClipButtonInNoteFooter).includes('quote');
+		if (prefer.s.directRenote && quoteFooterActionEnabled) {
+			performDefaultRenote({
 				note: rawNote,
 				renoteButton: els.renoteButton,
 				mock: props.mock,
@@ -249,7 +277,7 @@ export function useNote(
 
 	async function reply() {
 		if (props.mock) return;
-		const isLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext.value });
+		const isLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext });
 		if (!isLoggedIn) return;
 		os.post({
 			reply: appearNote,
@@ -260,7 +288,7 @@ export function useNote(
 	}
 
 	async function react(customCallback?: (reaction: string) => void) {
-		const isLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext.value });
+		const isLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext });
 		if (!isLoggedIn) return;
 		showMovedDialog();
 
@@ -312,7 +340,7 @@ export function useNote(
 
 	// クイックいいね (selectReaction を使用する heart ボタン)
 	async function heartReact(customMockCallback?: (reaction: string) => void) {
-		const isLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext.value });
+		const isLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext });
 		if (!isLoggedIn) return;
 		showMovedDialog();
 
@@ -335,7 +363,6 @@ export function useNote(
 			noteId: appearNote.id,
 			reaction: prefer.s.selectReaction,
 		}).then(() => {
-			$appearNote.myReaction = prefer.s.selectReaction;
 			noteEvents.emit(`reacted:${appearNote.id}`, {
 				userId: $i!.id,
 				reaction: prefer.s.selectReaction,
@@ -359,7 +386,7 @@ export function useNote(
 
 	async function reactViaMfmEmoji(reaction: string) {
 		if (props.mock) return;
-		const isLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext.value });
+		const isLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext });
 		if (!isLoggedIn) return;
 		showMovedDialog();
 		sound.playMisskeySfx('reaction');
@@ -374,42 +401,50 @@ export function useNote(
 		});
 	}
 
-	function undoReact(): void {
-		const oldReaction = $appearNote.myReaction;
+	function undoReact(reaction?: string): void {
+		const oldReaction = reaction ?? $appearNote.myReaction;
 		if (!oldReaction) return;
 		if (props.mock) return;
-		misskeyApi('notes/reactions/delete', { noteId: appearNote.id }).then(() => {
+		misskeyApi('notes/reactions/delete', { noteId: appearNote.id, reaction: oldReaction }).then(() => {
 			noteEvents.emit(`unreacted:${appearNote.id}`, { userId: $i!.id, reaction: oldReaction });
 		});
 	}
 
 	function toggleReact(customMockCallback?: (reaction: string) => void) {
-		if ($appearNote.myReaction == null) {
-			react(customMockCallback);
-		} else {
+		const myReactions = $appearNote.myReactions ?? [];
+		if (appearNote.reactionAcceptance === 'likeOnly' && myReactions.length === 1) {
 			if (props.mock && customMockCallback) {
-				customMockCallback($appearNote.myReaction);
+				customMockCallback(myReactions[0]);
 			} else {
-				undoReact();
+				undoReact(myReactions[0]);
 			}
+		} else {
+			react(customMockCallback);
 		}
 	}
 
 	function toggleHeartReact(customMockCallback?: (reaction: string) => void) {
-		if ($appearNote.myReaction == null) {
-			heartReact(customMockCallback);
-		} else {
+		const myReactions = $appearNote.myReactions ?? [];
+		// 件数ではなくクイックいいねで使う絵文字が既に付いているかで分岐する。
+		// 付いていればそのリアクションだけを取り消し、付いていなければ追加する
+		// likeOnly のノートではどの絵文字も ❤ に変換されて保存されるため、❤ を照合する
+		const selectReaction = appearNote.reactionAcceptance === 'likeOnly' ? '❤' : prefer.s.selectReaction;
+		const target = normalizeReactionForCompare(selectReaction);
+		const matched = myReactions.find(myReaction => normalizeReactionForCompare(myReaction) === target);
+		if (matched != null) {
 			if (props.mock && customMockCallback) {
-				customMockCallback($appearNote.myReaction);
+				customMockCallback(matched);
 			} else {
-				undoReact();
+				undoReact(matched);
 			}
+		} else {
+			heartReact(customMockCallback);
 		}
 	}
 
 	async function toggleFavorite() {
 		if (props.mock) return;
-		const IsLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext.value });
+		const IsLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext });
 		if (!IsLoggedIn) return;
 		claimAchievement('noteFavorited1');
 
@@ -431,11 +466,12 @@ export function useNote(
 		});
 		
 		isFavorited.value = !prev;
+        globalEvents.emit('noteFavoriteChanged', appearNote.id, !prev);
 	}
 
 // from kokonect-link/cherrypick
 function quote(): void {
-	pleaseLogin({ openOnRemote: pleaseLoginContext.value });
+	pleaseLogin({ openOnRemote: pleaseLoginContext });
 	if (!$i) return;
 	if (props.mock) {
 		return;
@@ -498,15 +534,34 @@ function quote(): void {
 
 	async function clip(): Promise<void> {
 		if (props.mock) return;
+		const activeClip = currentClip?.value;
+		if (activeClip != null && $i != null && activeClip.userId === $i.id) {
+			await os.apiWithDialog('clips/remove-note', { clipId: activeClip.id, noteId: appearNote.id });
+			updateCachedClipNotesCount(activeClip.id, -1);
+			globalEvents.emit('noteRemovedFromClip', activeClip.id, appearNote.id);
+			focus();
+			return;
+		}
 		os.popupMenu(await getNoteClipMenu({
 			note: rawNote,
 			currentClip: currentClip?.value,
 		}), els.clipButton?.value).then(focus);
 	}
 
+	async function runFooterMenuAction(action: string, ev: MouseEvent): Promise<void> {
+		if (props.mock) return;
+		await runNoteFooterMenuAction({
+			note: rawNote,
+			translating,
+			translation,
+			currentClip: currentClip?.value,
+			currentAntenna: currentAntenna?.value ?? undefined,
+		}, action, ev);
+	}
+
 	async function showRenoteMenu() {
 		if (props.mock) return;
-		const isLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext.value });
+		const isLoggedIn = await pleaseLogin({ openOnRemote: pleaseLoginContext });
 		if (!isLoggedIn) return;
 
 		const getUnrenote = () => ({
@@ -537,7 +592,7 @@ function quote(): void {
 		menuItems.push(getCopyNoteLinkMenu(rawNote, i18n.ts.copyLinkRenote));
 		menuItems.push({ type: 'divider' });
 
-		if (isMyRenote.value) {
+		if (isMyRenote) {
 			menuItems.push(getUnrenote());
 			os.popupMenu(menuItems, els.renoteTime?.value);
 		} else {
@@ -568,11 +623,12 @@ function quote(): void {
 		translation,
 		muted,
 		hardMuted,
+		aiTlFilterMuted,
 		collapsed,
 		renoteCollapsed,
 		isFavorited,
 
-		// 計算プロパティ
+		// 導出値
 		isMyRenote,
 		parsed,
 		urls,
@@ -594,6 +650,7 @@ function quote(): void {
 		onContextmenu,
 		showMenu,
 		clip,
+		runFooterMenuAction,
 		showRenoteMenu,
 		focus,
 		blur,

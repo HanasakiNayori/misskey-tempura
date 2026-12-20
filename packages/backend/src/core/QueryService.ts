@@ -114,6 +114,17 @@ export class QueryService {
 		}
 	}
 
+	// ugcVisibilityForVisitor: anonymous visitors must not be served UGC the instance
+	// lockdown denies them (server-level gate, same behavior as notes/show.ts)
+	@bindThis
+	public generateUgcVisibilityQueryForVisitor(q: SelectQueryBuilder<any>): void {
+		if (this.meta.ugcVisibilityForVisitor === 'none') {
+			q.andWhere('1=0');
+		} else if (this.meta.ugcVisibilityForVisitor === 'local') {
+			q.andWhere(`${q.alias}.userHost IS NULL`);
+		}
+	}
+
 	// ここでいうBlockedは被Blockedの意
 	@bindThis
 	public generateBlockedUserQueryForNotes(
@@ -206,7 +217,7 @@ export class QueryService {
 		}
 
 		const mutingInstanceQuery = this.userProfilesRepository.createQueryBuilder('user_profile')
-			.select('user_profile.mutedInstances')
+			.select('user_profile.mutedInstances || user_profile.blockedInstances')
 			.where('user_profile.userId = :muterId', { muterId: me.id });
 
 		// 投稿の作者をミュートしていない かつ
@@ -261,23 +272,45 @@ export class QueryService {
 	}
 
 	@bindThis
+	public generateInstanceBlockedUserQueryForUsers(q: SelectQueryBuilder<any>, me: { id: MiUser['id'] }): void {
+		const blockedInstanceQuery = this.userProfilesRepository.createQueryBuilder('user_profile')
+			.select('user_profile.blockedInstances')
+			.where('user_profile.userId = :instanceBlockerId', { instanceBlockerId: me.id });
+
+		q.andWhere(new Brackets(qb => {
+			qb
+				.where('user.host IS NULL')
+				.orWhere(`NOT ((${ blockedInstanceQuery.getQuery() })::jsonb ? user.host)`);
+		}));
+
+		q.setParameters(blockedInstanceQuery.getParameters());
+	}
+
+	@bindThis
 	public generateVisibilityQuery(q: SelectQueryBuilder<any>, me?: { id: MiUser['id'] } | null): void {
 		// This code must always be synchronized with the checks in NoteEntityService.isVisibleForMe and Stream abstract class Channel.isNoteVisibleForMe.
 		if (me == null) {
+			this.generateUgcVisibilityQueryForVisitor(q);
+
 			const profileSubQuery = this.userProfilesRepository.createQueryBuilder('profile')
 				.select('1')
 				.where('profile.userId = note.userId')
 				.andWhere(new Brackets(qb => {
 					qb
 						.where('(note.visibility = \'public\' AND profile.hidePublicNotes = TRUE)')
+						.orWhere('(note.visibility = \'public_non_ltl\' AND profile.hidePublicNotes = TRUE)')
 						.orWhere('(note.visibility = \'home\' AND profile.hideHomeNotes = TRUE)')
 						.orWhere('(note.localOnly = TRUE AND profile.hideLocalOnlyNotes = TRUE)');
 				}));
 
 			q.andWhere(new Brackets(qb => {
 				qb
-					.where('note.visibility = \'public\'')
-					.orWhere('note.visibility = \'home\'')
+					.where(new Brackets(qb2 => {
+						qb2
+							.where('note.visibility = \'public\'')
+							.orWhere('note.visibility = \'public_non_ltl\'')
+							.orWhere('note.visibility = \'home\'');
+					}))
 				// プロフィールで非表示設定されているノートを除外
 					.andWhere(`NOT EXISTS (${profileSubQuery.getQuery()})`);
 			}));
@@ -292,13 +325,13 @@ export class QueryService {
 					.where(new Brackets(qb => {
 						qb
 							.where('note.visibility = \'public\'')
+							.orWhere('note.visibility = \'public_non_ltl\'')
 							.orWhere('note.visibility = \'home\'');
 					}))
 				// または 自分自身
 					.orWhere('note.userId = :meId')
 				// または 自分宛て
 					.orWhere(':meIdAsList <@ note.visibleUserIds')
-					.orWhere(':meIdAsList <@ note.mentions')
 					.orWhere(new Brackets(qb => {
 						qb
 						// または フォロワー宛ての投稿であり、
@@ -308,7 +341,9 @@ export class QueryService {
 								// 自分がフォロワーである
 									.where(`note.userId IN (${ followingQuery.getQuery() })`)
 								// または 自分の投稿へのリプライ
-									.orWhere('note.replyUserId = :meId');
+									.orWhere('note.replyUserId = :meId')
+								// または 自分へのメンション (specified の場合はメンションされていても visibleUserIds に含まれていなければ見れない)
+									.orWhere(':meIdAsList <@ note.mentions');
 							}));
 					}));
 			}));
@@ -407,5 +442,45 @@ export class QueryService {
 				.andWhere(brakets('replyUser'))
 				.andWhere(brakets('renoteUser'));
 		}
+	}
+
+	/**
+	 * フォロー関係 (following テーブルの行) を、一覧の持ち主の公開範囲設定に従って閲覧者に開示してよいものだけに絞り込む。
+	 * - `followers`: フォロイーのフォロワー一覧として扱い、フォロイーの followersVisibility で判定する (users/followers と同一基準)
+	 * - `following`: フォロワーのフォロー一覧として扱い、フォロワーの followingVisibility で判定する (users/following と同一基準)
+	 * モデレーターによる例外は呼び出し元で扱う。
+	 */
+	@bindThis
+	public generateFollowingRelationVisibilityQuery(q: SelectQueryBuilder<any>, list: 'followers' | 'following', me?: { id: MiUser['id'] } | null): void {
+		const alias = q.alias;
+		const ownerColumn = list === 'followers' ? `${alias}.followeeId` : `${alias}.followerId`;
+		const visibilityColumn = list === 'followers' ? 'ownerProfile.followersVisibility' : 'ownerProfile.followingVisibility';
+
+		q.innerJoin(this.userProfilesRepository.metadata.targetName, 'ownerProfile', `ownerProfile.userId = ${ownerColumn}`);
+
+		if (me == null) {
+			q.andWhere(`${visibilityColumn} = 'public'`);
+			return;
+		}
+
+		const meFollowingQuery = this.followingsRepository.createQueryBuilder('meFollowing')
+			.select('meFollowing.followeeId')
+			.where('meFollowing.followerId = :meId');
+
+		q.andWhere(new Brackets(qb => {
+			qb
+				// 公開されている
+				.where(`${visibilityColumn} = 'public'`)
+				// または 自分自身の一覧
+				.orWhere(`${ownerColumn} = :meId`)
+				// または フォロワー限定で、自分が持ち主をフォローしている
+				.orWhere(new Brackets(qb => {
+					qb
+						.where(`${visibilityColumn} = 'followers'`)
+						.andWhere(`${ownerColumn} IN (${ meFollowingQuery.getQuery() })`);
+				}));
+		}));
+
+		q.setParameters({ meId: me.id });
 	}
 }

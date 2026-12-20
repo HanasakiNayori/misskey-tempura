@@ -37,6 +37,11 @@ SPDX-License-Identifier: AGPL-3.0-only
 					<template #label>{{ i18n.ts._advancedSearch._searchOperator.label }}</template>
 				</MkRadios>
 
+				<MkSwitch v-model="advancedSyntax">
+					<template #label>{{ i18n.ts._advancedSearch.advancedSyntax }}</template>
+					<template #caption>{{ i18n.ts._advancedSearch.advancedSyntaxCaption }}</template>
+				</MkSwitch>
+
 				<MkInput
 					v-model="excludeWords"
 					:placeholder="i18n.ts._advancedSearch.excludeWords"
@@ -75,23 +80,6 @@ SPDX-License-Identifier: AGPL-3.0-only
 				>
 					<template #label>{{ i18n.ts._noteSearch._type.poll }}</template>
 				</MkRadios>
-
-				<div class="_gaps_s">
-					<MkInput
-						v-model="sinceDate"
-						type="datetime-local"
-						:placeholder="i18n.ts._advancedSearch.sinceDate"
-					>
-						<template #label>{{ i18n.ts._advancedSearch.sinceDate }}</template>
-					</MkInput>
-					<MkInput
-						v-model="untilDate"
-						type="datetime-local"
-						:placeholder="i18n.ts._advancedSearch.untilDate"
-					>
-						<template #label>{{ i18n.ts._advancedSearch.untilDate }}</template>
-					</MkInput>
-				</div>
 			</div>
 		</MkFolder>
 
@@ -204,17 +192,14 @@ SPDX-License-Identifier: AGPL-3.0-only
 	<MkFoldableSection v-if="paginator">
 		<template #header>
 			{{ i18n.ts.searchResult }}
-			<span v-if="hitCount !== null" class="_text">
-				{{ i18n.tsx.searchResults({ search: hitCount }) }}
-			</span>
 		</template>
-		<MkNotesTimeline :key="`searchNotes:${key}`" :paginator="paginator" :autoLoad="false"/>
+		<MkNotesTimeline :key="`searchNotes:${key}`" :paginator="paginator"/>
 	</MkFoldableSection>
 </div>
 </template>
 
 <script lang="ts" setup>
-import { computed, markRaw, ref, shallowRef, toRef, nextTick } from 'vue';
+import { computed, markRaw, ref, shallowRef } from 'vue';
 import { host as localHost } from '@@/js/config.js';
 import type * as Misskey from 'misskey-js';
 import { $i } from '@/i.js';
@@ -232,6 +217,16 @@ import MkRadios from '@/components/MkRadios.vue';
 import MkUserCardMini from '@/components/MkUserCardMini.vue';
 import MkFolder from '@/components/MkFolder.vue';
 import { Paginator } from '@/utility/paginator.js';
+import {
+	hasValidNoteSearchFilters,
+	noteSearchDatetimeLocalToTimestamp,
+	noteSearchTimestampToDatetimeLocal,
+	parseNoteSearchQuery,
+	resolveNoteSearchTarget,
+	serializeNoteSearchApiParams,
+	serializeNoteSearchUrl,
+} from './search.note.filters.js';
+import type { NoteSearchFilterState, NoteSearchScope } from './search.note.filters.js';
 import type { MkRadiosOption } from '@/components/MkRadios.vue';
 
 const searchOperatorOptions: MkRadiosOption[] = [
@@ -258,8 +253,6 @@ const props = withDefaults(defineProps<{
 	userId?: string;
 	username?: string;
 	host?: string | null;
-	sinceDate?: string;
-	untilDate?: string;
 	visibility?: string;
 	hasFiles?: string;
 	hasCw?: string;
@@ -267,13 +260,14 @@ const props = withDefaults(defineProps<{
 	hasPoll?: string;
 	searchOperator?: string;
 	excludeWords?: string;
+	rangeStartAt?: string;
+	rangeEndAt?: string;
+	advancedSyntax?: string;
 }>(), {
 	query: '',
 	userId: undefined,
 	username: undefined,
 	host: '',
-	sinceDate: undefined,
-	untilDate: undefined,
 	visibility: 'all',
 	hasFiles: 'all',
 	hasCw: 'all',
@@ -281,56 +275,48 @@ const props = withDefaults(defineProps<{
 	hasPoll: 'all',
 	searchOperator: 'and',
 	excludeWords: '',
+	rangeStartAt: undefined,
+	rangeEndAt: undefined,
+	advancedSyntax: undefined,
 });
 
 const router = useRouter();
 
-const key = ref(0);
-const paginator = shallowRef<Paginator<'notes/search'> | null>(null);
-const hitCount = ref<number | null>(null);
-
-const searchQuery = ref(toRef(props, 'query').value);
-const hostInput = ref(toRef(props, 'host').value);
-const visibilitySelect = ref<'all' | 'public' | 'home' | 'followers' | 'specified'>(toRef(props, 'visibility').value as any);
-const hasFiles = ref<'all' | 'with' | 'without'>(toRef(props, 'hasFiles').value as any);
-const hasCw = ref<'all' | 'with' | 'without'>(toRef(props, 'hasCw').value as any);
-const hasReply = ref<'all' | 'with' | 'without'>(toRef(props, 'hasReply').value as any);
-const hasPoll = ref<'all' | 'with' | 'without'>(toRef(props, 'hasPoll').value as any);
-const searchOperator = ref<'and' | 'or'>(toRef(props, 'searchOperator').value as any);
-const excludeWords = ref<string>(toRef(props, 'excludeWords').value);
-
-// URLパラメータからsinceDate/untilDateを適切に変換
-const convertTimestampToDatetimeLocal = (timestamp: string | undefined): string | null => {
-	if (!timestamp) return null;
-	const parsedTimestamp = parseInt(timestamp);
-	if (isNaN(parsedTimestamp)) return null;
-	const date = new Date(parsedTimestamp);
-	if (isNaN(date.getTime())) return null;
-	return date.toISOString().slice(0, 16); // YYYY-MM-DDTHH:MM形式
-};
-
-const sinceDate = ref<string | null>(convertTimestampToDatetimeLocal(toRef(props, 'sinceDate').value));
-const untilDate = ref<string | null>(convertTimestampToDatetimeLocal(toRef(props, 'untilDate').value));
-const rangeStartAt = ref<string | null>(null);
-const rangeEndAt = ref<string | null>(null);
-
-const user = shallowRef<Misskey.entities.UserDetailed | null>(null);
-
 // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
 const noteSearchableScope = instance.noteSearchableScope ?? 'local';
+const initialSearchQuery = parseNoteSearchQuery(props, { noteSearchableScope });
+
+const key = ref(0);
+const paginator = shallowRef<Paginator<'notes/search'> | null>(null);
+
+const searchQuery = ref(initialSearchQuery.filters.query);
+const hostInput = ref(initialSearchQuery.filters.hostInput);
+const visibilitySelect = ref(initialSearchQuery.filters.visibility);
+const hasFiles = ref(initialSearchQuery.filters.hasFiles);
+const hasCw = ref(initialSearchQuery.filters.hasCw);
+const hasReply = ref(initialSearchQuery.filters.hasReply);
+const hasPoll = ref(initialSearchQuery.filters.hasPoll);
+const searchOperator = ref(initialSearchQuery.filters.searchOperator);
+const excludeWords = ref(initialSearchQuery.filters.excludeWords);
+const advancedSyntax = ref(initialSearchQuery.filters.advancedSyntax);
+const rangeStartAt = ref<string | null>(initialSearchQuery.filters.rangeStartAt == null ? null : noteSearchTimestampToDatetimeLocal(initialSearchQuery.filters.rangeStartAt));
+const rangeEndAt = ref<string | null>(initialSearchQuery.filters.rangeEndAt == null ? null : noteSearchTimestampToDatetimeLocal(initialSearchQuery.filters.rangeEndAt));
+
+const user = shallowRef<Misskey.entities.UserLite | null>(null);
+const searchScope = ref<NoteSearchScope>(initialSearchQuery.filters.scope);
 
 //#region set user
 let fetchedUser: Misskey.entities.UserDetailed | null = null;
 
-if (props.userId) {
+if (initialSearchQuery.requestedUser.userId) {
 	fetchedUser = await misskeyApi('users/show', {
-		userId: props.userId,
+		userId: initialSearchQuery.requestedUser.userId,
 	}).catch(() => null);
 }
 
-if (props.username && fetchedUser == null) {
+if (initialSearchQuery.requestedUser.username && fetchedUser == null) {
 	fetchedUser = await misskeyApi('users/show', {
-		username: props.username,
+		username: initialSearchQuery.requestedUser.username,
 		...(props.host ? { host: props.host } : {}),
 	}).catch(() => null);
 }
@@ -338,16 +324,10 @@ if (props.username && fetchedUser == null) {
 if (fetchedUser != null) {
 	if (!(noteSearchableScope === 'local' && fetchedUser.host != null)) {
 		user.value = fetchedUser;
+		searchScope.value = 'user';
 	}
 }
 //#endregion
-
-const searchScope = ref<'all' | 'local' | 'server' | 'user'>((() => {
-	if (user.value != null) return 'user';
-	if (noteSearchableScope === 'local') return 'local';
-	if (hostInput.value) return 'server';
-	return 'all';
-})());
 
 const searchScopeDef = computed<MkRadiosOption[]>(() => {
 	const options: MkRadiosOption[] = [];
@@ -367,81 +347,31 @@ const searchScopeDef = computed<MkRadiosOption[]>(() => {
 	return options;
 });
 
-type SearchParams = {
-	readonly query: string;
-	readonly host?: string;
-	readonly userId?: string;
-	readonly rangeStartAt?: number | null;
-	readonly rangeEndAt?: number | null;
-};
-
-const fixHostIfLocal = (target: string | null | undefined) => {
-	if (!target || target === localHost) return '.';
-	return target;
-};
-
-const hasValidFilters = computed(() => {
-	return visibilitySelect.value !== 'all' ||
-		hasFiles.value !== 'all' ||
-		hasCw.value !== 'all' ||
-		hasReply.value !== 'all' ||
-		hasPoll.value !== 'all' ||
-		sinceDate.value !== null ||
-		untilDate.value !== null ||
-		searchQuery.value.trim() !== '' ||
-		excludeWords.value.trim() !== '' ||
-		user.value !== null;
+const noteSearchContext = () => ({
+	federation: instance.federation,
+	localHost,
 });
 
-const searchRange = () => {
-	return {
-		rangeStartAt: rangeStartAt.value ? new Date(rangeStartAt.value).getTime() : null,
-		rangeEndAt: rangeEndAt.value ? new Date(rangeEndAt.value).getTime() : null,
-	};
-};
+const filterState = computed<NoteSearchFilterState>(() => ({
+	query: searchQuery.value,
+	scope: searchScope.value,
+	hostInput: hostInput.value,
+	user: user.value,
+	visibility: visibilitySelect.value,
+	hasFiles: hasFiles.value,
+	hasCw: hasCw.value,
+	hasReply: hasReply.value,
+	hasPoll: hasPoll.value,
+	searchOperator: searchOperator.value,
+	excludeWords: excludeWords.value,
+	rangeStartAt: noteSearchDatetimeLocalToTimestamp(rangeStartAt.value),
+	rangeEndAt: noteSearchDatetimeLocalToTimestamp(rangeEndAt.value),
+	advancedSyntax: advancedSyntax.value,
+}));
 
-const searchParams = computed<SearchParams | null>(() => {
-	const trimmedQuery = searchQuery.value.trim();
+const hasValidFilters = computed(() => hasValidNoteSearchFilters(filterState.value));
 
-	// 空のクエリでもフィルター検索を許可するため、常に有効なパラメータを返す
-	if (searchScope.value === 'user') {
-		if (user.value == null) return null;
-		return {
-			query: trimmedQuery,
-			host: fixHostIfLocal(user.value.host),
-			userId: user.value.id,
-			...searchRange(),
-		};
-	}
-
-	if (instance.federation !== 'none' && searchScope.value === 'server') {
-		let trimmedHost = hostInput.value?.trim();
-		if (!trimmedHost) return null;
-		if (trimmedHost.startsWith('https://') || trimmedHost.startsWith('http://')) {
-			try {
-				trimmedHost = new URL(trimmedHost).host;
-			} catch (err) { /* empty */ }
-		}
-		return {
-			query: trimmedQuery,
-			host: fixHostIfLocal(trimmedHost),
-			...searchRange(),
-		};
-	}
-
-	if (instance.federation === 'none' || searchScope.value === 'local') {
-		return {
-			query: trimmedQuery,
-			host: '.',
-			...searchRange(),
-		};
-	}
-
-	return {
-		query: trimmedQuery,
-		...searchRange(),
-	};
-});
+const searchParams = computed(() => resolveNoteSearchTarget(filterState.value, noteSearchContext()));
 
 function selectUser() {
 	os.selectUser({
@@ -462,70 +392,10 @@ function removeUser() {
 
 //region Copy search URL
 async function copySearchUrl() {
-	const params = new URLSearchParams();
-
-	if (searchQuery.value) {
-		params.set('q', searchQuery.value);
-	}
-
-	if (user.value) {
-		params.set('userId', user.value.id);
-		if (user.value.username) {
-			params.set('username', user.value.username);
-		}
-		if (user.value.host) {
-			params.set('userHost', user.value.host);
-		}
-	}
-
-	if (searchScope.value === 'local') {
-		params.set('host', 'local');
-	} else if (searchScope.value === 'server' && hostInput.value) {
-		params.set('host', hostInput.value);
-	}
-
-	if (visibilitySelect.value !== 'all') {
-		params.set('visibility', visibilitySelect.value);
-	}
-
-	if (hasFiles.value !== 'all') {
-		params.set('hasFiles', hasFiles.value);
-	}
-
-	if (hasCw.value !== 'all') {
-		params.set('hasCw', hasCw.value);
-	}
-
-	if (hasReply.value !== 'all') {
-		params.set('hasReply', hasReply.value);
-	}
-
-	if (hasPoll.value !== 'all') {
-		params.set('hasPoll', hasPoll.value);
-	}
-
-	if (searchOperator.value === 'and') {
-		params.set('searchOperator', 'and');
-	} else if (searchOperator.value === 'or') {
-		params.set('searchOperator', 'or');
-	}
-
-	if (excludeWords.value.trim() !== '') {
-		params.set('excludeWords', excludeWords.value);
-	}
-
-	if (sinceDate.value) {
-		params.set('sinceDate', new Date(sinceDate.value).getTime().toString());
-	}
-	if (untilDate.value) {
-		params.set('untilDate', new Date(untilDate.value).getTime().toString());
-	}
-
-	const url = new URL(window.location.origin + window.location.pathname);
-	url.search = params.toString();
+	const url = serializeNoteSearchUrl(filterState.value, window.location.origin + window.location.pathname);
 
 	try {
-		await navigator.clipboard.writeText(url.toString());
+		await navigator.clipboard.writeText(url);
 		os.success();
 	} catch (err) {
 		os.alert({
@@ -540,38 +410,7 @@ async function search() {
 	// 空のクエリでもフィルター検索を許可するため、条件を緩和
 	if (searchParams.value == null && !hasValidFilters.value) return;
 
-	const params: any = {
-		visibility: visibilitySelect.value,
-		hasFiles: hasFiles.value,
-		hasCw: hasCw.value,
-		hasReply: hasReply.value,
-		hasPoll: hasPoll.value,
-	};
-
-	// 新しいフィルターを追加
-	if (searchOperator.value === 'and') {
-		params.searchOperator = 'and';
-	} else if (searchOperator.value === 'or') {
-		params.searchOperator = 'or';
-	}
-
-	// 複数の検索語を処理
-	const trimmedQuery = searchQuery.value.trim();
-	if (trimmedQuery !== '') {
-		params.query = trimmedQuery;
-	}
-
-	if (sinceDate.value) {
-		params.sinceDate = new Date(sinceDate.value).getTime();
-	}
-	if (untilDate.value) {
-		params.untilDate = new Date(untilDate.value).getTime();
-	}
-
-	// 除外語を処理
-	if (excludeWords.value.trim() !== '') {
-		params.excludeWords = excludeWords.value.split(',').map(word => word.trim()).filter(word => word !== '');
-	}
+	const params = serializeNoteSearchApiParams(filterState.value, noteSearchContext());
 
 	//#region AP lookup
 	if (searchParams.value && searchParams.value.query) {
@@ -583,15 +422,15 @@ async function search() {
 			if (!confirm.canceled) {
 				const res = await apLookup(searchParams.value.query);
 
-				if (res.type === 'User') {
-					router.push('/@:acct/:page?', {
+			if (res.type === 'User') {
+				router.push('/@:acct/:page?', {
 					params: {
 						acct: `${res.object.username}@${res.object.host}`,
 					},
 				});
-				// eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-				} else if (res.type === 'Note') {
-					router.push('/notes/:noteId/:initialTab?', {
+			// eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+			} else if (res.type === 'Note') {
+				router.push('/notes/:noteId/:initialTab?', {
 					params: {
 						noteId: res.object.id,
 					},
@@ -613,13 +452,13 @@ async function search() {
 				}
 			}
 
-			if (searchParams.value.query.startsWith('#')) {
-				const confirm = await os.confirm({
-					type: 'info',
-					text: i18n.ts.openTagPageConfirm,
-				});
-				if (!confirm.canceled) {
-					router.push('/tags/:tag', {
+		if (searchParams.value.query.startsWith('#')) {
+			const confirm = await os.confirm({
+				type: 'info',
+				text: i18n.ts.openTagPageConfirm,
+			});
+			if (!confirm.canceled) {
+				router.push('/tags/:tag', {
 					params: {
 						tag: searchParams.value.query.substring(1),
 					},
@@ -631,36 +470,10 @@ async function search() {
 	}
 	//#endregion
 
-	if (searchParams.value) {
-		if (searchParams.value.query) {
-			params.query = searchParams.value.query;
-		}
-		if (searchParams.value.host) {
-			params.host = searchParams.value.host;
-		}
-		if (searchParams.value.userId) {
-			params.userId = searchParams.value.userId;
-		}
-	} else if (user.value !== null) {
-		params.userId = user.value.id;
-
-		if (user.value.host) {
-			params.host = fixHostIfLocal(user.value.host);
-		}
-	}
-
 	paginator.value = markRaw(new Paginator('notes/search', {
 		limit: 10,
 		params: params,
 	}));
-
-	// 手動で初期化してヒット数を取得
-	try {
-		await paginator.value.init();
-		hitCount.value = paginator.value.items.value.length;
-	} catch (err) {
-		hitCount.value = null;
-	}
 
 	key.value++;
 }
